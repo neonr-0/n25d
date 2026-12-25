@@ -67,6 +67,9 @@ n25dModel* n25dModelNew(float width, float height);
 //				charLen - Length of string
 //////////////////////////////////////////////////////////////////////////
 void n25dModelSetName(n25dModel* p_n25dmodel, char* charA, int32_t charLen);
+// Borrowed model name; name_len is authoritative. NULL/-1 on a NULL model.
+// Pointer valid until the next n25dModelSetName or model free; do not free.
+char* n25dModelGetName(n25dModel* p_n25dModel, int32_t* name_len);
 #pragma region n25dParts
 //////////////////////////////////////////////////////////////////////////
 // Parts section
@@ -84,6 +87,8 @@ void n25dModelSetName(n25dModel* p_n25dmodel, char* charA, int32_t charLen);
 //				height - part height
 //////////////////////////////////////////////////////////////////////////
 int32_t n25dPartNew(n25dModel* p_n25dModel, n25dTexture in_texture, float x, float y, float width, float height);
+// Return part count, or -1 for a NULL model.
+int32_t n25dModelGetPartCount(n25dModel* p_n25dModel);
 //////////////////////////////////////////////////////////////////////////
 // n25dPartSetAlpha(n25dModel* p_n25dModel, int32_t n25dPartID, float base_alpha);
 // return 0 on success, -1 on failure
@@ -114,6 +119,9 @@ int32_t n25dPartSetVisibility(n25dModel* p_n25dModel, int32_t n25dPartID, int32_
 // return 1 when visible, 0 when hidden, -1 on a bad model/part id
 //////////////////////////////////////////////////////////////////////////
 int32_t n25dPartGetVisibility(n25dModel* p_n25dModel, int32_t n25dPartID);
+// Return 0 and store the full uint32 texture id, or -1 for a bad model/part
+// id. Out param avoids sentinel ambiguity: any uint32 id is valid data.
+int32_t n25dPartGetTextureID(n25dModel* p_n25dModel, int32_t n25dPartID, uint32_t* outTextureID);
 //////////////////////////////////////////////////////////////////////////
 // n25dPartParamNew(n25dPart* pPart);
 // no return data
@@ -237,6 +245,17 @@ int32_t n25dModelParamNew(n25dModel* p_n25dModel, char* name, int32_t name_len, 
 //////////////////////////////////////////////////////////////////////////
 int32_t n25dModelGetParamID(n25dModel* p_n25dModel, char* name, int32_t name_len);
 
+// Return param count, or -1 for a NULL model.
+int32_t n25dModelGetParamCount(n25dModel* p_n25dModel);
+// Borrowed param name; name_len is authoritative. NULL/-1 on a bad id.
+// Pointer valid until model free; do not free.
+char* n25dModelGetParamName(n25dModel* p_n25dModel, int32_t paramID, int32_t* name_len);
+// Return param def/min/max/live value, or 0.0f on a bad id.
+float n25dModelGetParamDef(n25dModel* p_n25dModel, int32_t paramID);
+float n25dModelGetParamMin(n25dModel* p_n25dModel, int32_t paramID);
+float n25dModelGetParamMax(n25dModel* p_n25dModel, int32_t paramID);
+float n25dModelGetParamValue(n25dModel* p_n25dModel, int32_t paramID);
+
 //////////////////////////////////////////////////////////////////////////
 // n25dModelSetParam(n25dModel* p_n25dModel, int32_t ParamID, float value);
 // no return data
@@ -288,6 +307,12 @@ int32_t n25dModelPoseAddParam(n25dModel* p_n25dModel, int32_t poseID, int32_t pa
 //				name_len - name length in bytes
 //////////////////////////////////////////////////////////////////////////
 int32_t n25dModelGetPoseID(n25dModel* p_n25dModel, char* name, int32_t name_len);
+
+// Return pose count, or -1 for a NULL model.
+int32_t n25dModelGetPoseCount(n25dModel* p_n25dModel);
+// Borrowed pose name; name_len is authoritative. NULL/-1 on a bad id.
+// Pointer valid until model free; do not free.
+char* n25dModelGetPoseName(n25dModel* p_n25dModel, int32_t poseID, int32_t* name_len);
 
 //////////////////////////////////////////////////////////////////////////
 // n25dModelApplyPose(n25dModel* p_n25dModel, int32_t poseID);
@@ -363,6 +388,12 @@ int32_t n25dModelMotionCurveKeySetEase(n25dModel* p_n25dModel, int32_t motionID,
 //				name_len - name length in bytes
 //////////////////////////////////////////////////////////////////////////
 int32_t n25dModelGetMotionID(n25dModel* p_n25dModel, char* name, int32_t name_len);
+
+// Return motion count, or -1 for a NULL model.
+int32_t n25dModelGetMotionCount(n25dModel* p_n25dModel);
+// Borrowed motion name; name_len is authoritative. NULL/-1 on a bad id.
+// Pointer valid until model free; do not free.
+char* n25dModelGetMotionName(n25dModel* p_n25dModel, int32_t motionID, int32_t* name_len);
 
 //////////////////////////////////////////////////////////////////////////
 // n25dModelMotionGetCurveCount(n25dModel* p_n25dModel, int32_t motionID);

@@ -137,6 +137,16 @@ void n25dModelSetName(n25dModel* p_n25dmodel, char* charA, int32_t charLen)
 	p_n25dmodel->nModelName[charLen] = '\0';
 	p_n25dmodel->nModelNameLen = charLen;
 }
+char* n25dModelGetName(n25dModel* p_n25dModel, int32_t* name_len)
+{
+	if (name_len != NULL)
+		*name_len = -1;
+	if (p_n25dModel == NULL)
+		return NULL;
+	if (name_len != NULL)
+		*name_len = p_n25dModel->nModelNameLen;
+	return p_n25dModel->nModelName;
+}
 //Parts section
 int32_t n25dPartNew(n25dModel* p_n25dModel, n25dTexture in_texture, float x, float y, float width, float height)
 {
@@ -186,6 +196,12 @@ int32_t n25dPartNew(n25dModel* p_n25dModel, n25dTexture in_texture, float x, flo
 	p_n25dModel->nPartCount++;
 	return p_n25dModel->nPartCount - 1;
 }
+int32_t n25dModelGetPartCount(n25dModel* p_n25dModel)
+{
+	if (p_n25dModel == NULL)
+		return -1;
+	return p_n25dModel->nPartCount;
+}
 int32_t n25dPartSetAlpha(n25dModel* p_n25dModel, int32_t n25dPartID, float base_alpha)
 {
 	if (p_n25dModel == NULL || p_n25dModel->nPart == NULL ||
@@ -227,6 +243,15 @@ int32_t n25dPartGetVisibility(n25dModel* p_n25dModel, int32_t n25dPartID)
 		n25dPartID < 0 || n25dPartID >= p_n25dModel->nPartCount)
 		return -1;
 	return p_n25dModel->nPart[n25dPartID].visible ? 1 : 0;
+}
+int32_t n25dPartGetTextureID(n25dModel* p_n25dModel, int32_t n25dPartID, uint32_t* outTextureID)
+{
+	if (p_n25dModel == NULL || p_n25dModel->nPart == NULL ||
+		n25dPartID < 0 || n25dPartID >= p_n25dModel->nPartCount)
+		return -1;
+	if (outTextureID != NULL)
+		*outTextureID = p_n25dModel->nPart[n25dPartID].TextureID.id;
+	return 0;
 }
 void n25dPartSetUVTexture(n25dModel* p_n25dModel, int32_t n25dPartID, float u, float v, float u_end, float v_end)
 {
@@ -692,6 +717,52 @@ int32_t n25dModelGetParamID(n25dModel* p_n25dModel, char* name, int32_t name_len
 	return -1;
 }
 
+int32_t n25dModelGetParamCount(n25dModel* p_n25dModel)
+{
+	if (p_n25dModel == NULL)
+		return -1;
+	return p_n25dModel->nParamC;
+}
+char* n25dModelGetParamName(n25dModel* p_n25dModel, int32_t paramID, int32_t* name_len)
+{
+	if (name_len != NULL)
+		*name_len = -1;
+	if (p_n25dModel == NULL || p_n25dModel->nParam == NULL ||
+		paramID < 0 || paramID >= p_n25dModel->nParamC)
+		return NULL;
+	if (name_len != NULL)
+		*name_len = p_n25dModel->nParam[paramID].name_len;
+	return p_n25dModel->nParam[paramID].name;
+}
+float n25dModelGetParamDef(n25dModel* p_n25dModel, int32_t paramID)
+{
+	if (p_n25dModel == NULL || p_n25dModel->nParam == NULL ||
+		paramID < 0 || paramID >= p_n25dModel->nParamC)
+		return 0.0f;
+	return p_n25dModel->nParam[paramID].param_def;
+}
+float n25dModelGetParamMin(n25dModel* p_n25dModel, int32_t paramID)
+{
+	if (p_n25dModel == NULL || p_n25dModel->nParam == NULL ||
+		paramID < 0 || paramID >= p_n25dModel->nParamC)
+		return 0.0f;
+	return p_n25dModel->nParam[paramID].param_min;
+}
+float n25dModelGetParamMax(n25dModel* p_n25dModel, int32_t paramID)
+{
+	if (p_n25dModel == NULL || p_n25dModel->nParam == NULL ||
+		paramID < 0 || paramID >= p_n25dModel->nParamC)
+		return 0.0f;
+	return p_n25dModel->nParam[paramID].param_max;
+}
+float n25dModelGetParamValue(n25dModel* p_n25dModel, int32_t paramID)
+{
+	if (p_n25dModel == NULL || p_n25dModel->nParam == NULL ||
+		paramID < 0 || paramID >= p_n25dModel->nParamC)
+		return 0.0f;
+	return p_n25dModel->nParam[paramID].param_cur;
+}
+
 void n25dModelSetParam(n25dModel* p_n25dModel, int32_t ParamID, float value)
 {
 	if (p_n25dModel == NULL || ParamID < 0 || ParamID >= p_n25dModel->nParamC)
@@ -782,6 +853,24 @@ int32_t n25dModelGetPoseID(n25dModel* p_n25dModel, char* name, int32_t name_len)
 			return i;
 	}
 	return -1;
+}
+
+int32_t n25dModelGetPoseCount(n25dModel* p_n25dModel)
+{
+	if (p_n25dModel == NULL)
+		return -1;
+	return p_n25dModel->nPoseC;
+}
+char* n25dModelGetPoseName(n25dModel* p_n25dModel, int32_t poseID, int32_t* name_len)
+{
+	if (name_len != NULL)
+		*name_len = -1;
+	if (p_n25dModel == NULL || p_n25dModel->nPose == NULL ||
+		poseID < 0 || poseID >= p_n25dModel->nPoseC)
+		return NULL;
+	if (name_len != NULL)
+		*name_len = p_n25dModel->nPose[poseID].name_len;
+	return p_n25dModel->nPose[poseID].name;
 }
 
 void n25dModelApplyPose(n25dModel* p_n25dModel, int32_t poseID)
@@ -926,6 +1015,24 @@ int32_t n25dModelGetMotionID(n25dModel* p_n25dModel, char* name, int32_t name_le
 			return i;
 	}
 	return -1;
+}
+
+int32_t n25dModelGetMotionCount(n25dModel* p_n25dModel)
+{
+	if (p_n25dModel == NULL)
+		return -1;
+	return p_n25dModel->nMotionC;
+}
+char* n25dModelGetMotionName(n25dModel* p_n25dModel, int32_t motionID, int32_t* name_len)
+{
+	if (name_len != NULL)
+		*name_len = -1;
+	if (p_n25dModel == NULL || p_n25dModel->nMotion == NULL ||
+		motionID < 0 || motionID >= p_n25dModel->nMotionC)
+		return NULL;
+	if (name_len != NULL)
+		*name_len = p_n25dModel->nMotion[motionID].name_len;
+	return p_n25dModel->nMotion[motionID].name;
 }
 
 int32_t n25dModelMotionGetCurveCount(n25dModel* p_n25dModel, int32_t motionID)
