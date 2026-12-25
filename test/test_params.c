@@ -117,6 +117,9 @@ int main(void)
 		CHECK(v1m && v1m->nParam[0].name_len == 0, "v1: param unnamed");
 		CHECK(v1m && v1m->nParam[0].param_def == 0.5f, "v1: def == saved cur");
 		CHECK(v1m && v1m->nParam[0].param_min == -1.0f && v1m->nParam[0].param_max == 1.0f, "v1: min/max preserved");
+		CHECK(v1m && v1m->nPartCount == 1 && v1m->nPart[0].alpha_base == 1.0f &&
+			v1m->nPart[0].alpha_param_id == -1 && v1m->nPart[0].visible == 1 &&
+			n25dPartGetVisibility(v1m, 0) == 1, "v1: part render defaults");
 		if (v1m) n25dModelFree(v1m);
 	}
 	// 6. Bounds fix: part created AFTER a param has 0 mesh params -> ApplyParams must not crash
@@ -151,7 +154,7 @@ int main(void)
 		o = putf32(v2, o, 0.0f);      // def
 		o = putf32(v2, o, -1.0f);     // min
 		o = putf32(v2, o, 1.0f);      // max
-		o = put32(v2, o, 12);         // n25FileT_EOF
+		o = put32(v2, o, 14);         // n25FileT_EOF
 		n25dModel* cap = n25dLoadFromMemory(v2, o);
 		CHECK(cap == NULL, "cap: name_len > MAX -> NULL");
 		if (cap) n25dModelFree(cap);
@@ -206,7 +209,7 @@ int main(void)
 		o = putf32(v2neg, o, 0.0f);      // def
 		o = putf32(v2neg, o, -1.0f);     // min
 		o = putf32(v2neg, o, 1.0f);      // max
-		o = put32(v2neg, o, 12);         // n25FileT_EOF
+		o = put32(v2neg, o, 14);         // n25FileT_EOF
 		n25dModel* neg = n25dLoadFromMemory(v2neg, o);
 		CHECK(neg == NULL, "edge: negative name_len -> NULL");
 		if (neg) n25dModelFree(neg);

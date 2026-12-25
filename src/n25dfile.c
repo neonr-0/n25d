@@ -29,6 +29,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <assert.h>
+#include <math.h>
 //Internal headers
 #include "byte_order.h"
 #include "n25d.h"
@@ -94,14 +95,24 @@ int32_t n25dFileHelperGet_blob(void* p_Data, void* out_data, int32_t lenght, int
 	return dataLen += lenght;
 }
 
+static int n25dPartStateIsDefault(const n25dPart* part)
+{
+	return part->alpha_base == 1.0f && part->visible &&
+		part->alpha_param_id == -1 && part->alpha_scale == 0.0f && part->alpha_offset == 0.0f;
+}
 //Serialization buffer grow helper (check + realloc + OOM report)
 static int8_t* n25dSaveBufferGrow(int8_t* dataC, int32_t dataLen, int32_t* dataLenMax)
 {
 	if (dataLen > *dataLenMax - (MAX_BUFFER / 2))//Allocate more memory if need
 	{
-		dataC = (int8_t*)n25dMemoryDynHelper(dataC, sizeof(int8_t), dataLenMax, MAX_BUFFER);
-		if (dataC == NULL)
+		int8_t* grown = (int8_t*)n25dMemoryDynHelper(dataC, sizeof(int8_t), dataLenMax, MAX_BUFFER);
+		if (grown == NULL)
+		{
+			free(dataC); //Caller receives NULL; savefail frees NULL.
 			*dataLenMax = 0;
+			return NULL;
+		}
+		dataC = grown;
 	}
 	return dataC;
 }
@@ -380,6 +391,38 @@ int8_t* n25dSaveToMemory(n25dModel* p_n25dModel, int32_t* out_dataLen)
 		}
 	}
 
+	//Optional per-part render state after all motion blocks. Default parts add no bytes.
+	int32_t has_part_state = 0;
+	for (int i = 0; i < p_n25dModel->nPartCount; i++)
+	{
+		if (!n25dPartStateIsDefault(&p_n25dModel->nPart[i]))
+		{
+			has_part_state = 1;
+			break;
+		}
+	}
+	if (has_part_state)
+	{
+		dataC = n25dSaveBufferGrow(dataC, dataLen, &dataLenMax);
+		if (dataC == NULL) goto savefail;
+		dataLen = n25dFileHelperAdd_int32(dataC, n25FileT_ModelPartState, dataLen);
+		for (int i = 0; i < p_n25dModel->nPartCount; i++)
+		{
+			n25dPart* part = &p_n25dModel->nPart[i];
+			if (n25dPartStateIsDefault(part))
+				continue;
+			dataC = n25dSaveBufferGrow(dataC, dataLen, &dataLenMax);
+			if (dataC == NULL) goto savefail;
+			dataLen = n25dFileHelperAdd_int32(dataC, n25FileT_ModelPartState_next, dataLen);
+			dataLen = n25dFileHelperAdd_int32(dataC, i, dataLen);
+			dataLen = n25dFileHelperAdd_f32(dataC, part->alpha_base, dataLen);
+			dataLen = n25dFileHelperAdd_int32(dataC, part->visible ? 1 : 0, dataLen);
+			dataLen = n25dFileHelperAdd_int32(dataC, part->alpha_param_id, dataLen);
+			dataLen = n25dFileHelperAdd_f32(dataC, part->alpha_scale, dataLen);
+			dataLen = n25dFileHelperAdd_f32(dataC, part->alpha_offset, dataLen);
+		}
+	}
+
 	dataLen = n25dFileHelperAdd_int32(dataC, n25FileT_EOF, dataLen);
 	*out_dataLen = dataLen;
 	return dataC;
@@ -403,6 +446,8 @@ enum n25ParseSection
 	N25PS_PARAM_NEXT,
 	N25PS_POSES,
 	N25PS_POSE_NEXT,
+	N25PS_PART_STATE,
+	N25PS_PART_STATE_NEXT,
 	N25PS_GROUPS, // reserved section start (no payload yet)
 	N25PS_MOTIONS,// section start (no payload); motion blocks follow as N25PS_MOTION_NEXT
 	N25PS_MOTION_NEXT,
@@ -422,6 +467,8 @@ static int32_t n25dMarkerToSection(int32_t raw, int8_t isV2)
 		case (int32_t)n25FileT_ModelParam_next:return N25PS_PARAM_NEXT;
 		case (int32_t)n25FileT_ModelPoses:     return N25PS_POSES;
 		case (int32_t)n25FileT_ModelPose_next: return N25PS_POSE_NEXT;
+		case (int32_t)n25FileT_ModelPartState:      return N25PS_PART_STATE;
+		case (int32_t)n25FileT_ModelPartState_next: return N25PS_PART_STATE_NEXT;
 		case (int32_t)n25FileT_ModelGroups:    return N25PS_GROUPS;
 		case (int32_t)n25FileT_ModelMotions:   return N25PS_MOTIONS;
 		case (int32_t)n25FileT_ModelMotion_next: return N25PS_MOTION_NEXT;
@@ -495,6 +542,7 @@ n25dModel* n25dLoadFromMemory(int8_t* dataC, int32_t dataLenMax)
 	int8_t firstMarker = 1;
 	int8_t sawBegin = 0;
 	int8_t sawEOF = 0;
+	int32_t part_state_blocks = 0;
 
 	while (dataLen + (int32_t)sizeof(int32_t) <= dataLenMax)
 	{
@@ -692,6 +740,34 @@ n25dModel* n25dLoadFromMemory(int8_t* dataC, int32_t dataLenMax)
 				break;
 			}
 
+			case N25PS_PART_STATE_NEXT: //Optional per-part render state (v2)
+			{
+				//Bound streaming state blocks by part count to limit hostile allocations.
+				if (part_state_blocks >= p_n25dModel->nPartCount)
+					goto fail;
+				if ((int64_t)dataLen + 6 * (int64_t)sizeof(int32_t) > (int64_t)dataLenMax)
+					goto fail;
+				int32_t part_id = 0, visible = 0, alpha_param_id = -1;
+				float base_alpha = 1.0f, alpha_scale = 0.0f, alpha_offset = 0.0f;
+				dataLen = n25dFileHelperGet_int32(dataC, &part_id, dataLen);
+				dataLen = n25dFileHelperGet_f32(dataC, &base_alpha, dataLen);
+				dataLen = n25dFileHelperGet_int32(dataC, &visible, dataLen);
+				dataLen = n25dFileHelperGet_int32(dataC, &alpha_param_id, dataLen);
+				dataLen = n25dFileHelperGet_f32(dataC, &alpha_scale, dataLen);
+				dataLen = n25dFileHelperGet_f32(dataC, &alpha_offset, dataLen);
+				if (part_id < 0 || part_id >= p_n25dModel->nPartCount ||
+					(visible != 0 && visible != 1) ||
+					alpha_param_id < -1 || alpha_param_id >= p_n25dModel->nParamC ||
+					!isfinite(base_alpha) || !isfinite(alpha_scale) || !isfinite(alpha_offset))
+					goto fail;
+				if (n25dPartSetAlpha(p_n25dModel, part_id, base_alpha) < 0 ||
+					n25dPartSetAlphaParam(p_n25dModel, part_id, alpha_param_id, alpha_scale, alpha_offset) < 0 ||
+					n25dPartSetVisibility(p_n25dModel, part_id, visible) < 0)
+					goto fail;
+				part_state_blocks++;
+				break;
+			}
+
 			case N25PS_POSE_NEXT: //ModelPose block (v2)
 			{
 				//Bound streaming pose count by the header: reject an extra pose marker
@@ -821,6 +897,7 @@ n25dModel* n25dLoadFromMemory(int8_t* dataC, int32_t dataLenMax)
 			case N25PS_PARTS:
 			case N25PS_PARAMS:
 			case N25PS_POSES:
+			case N25PS_PART_STATE: // optional section start (no payload)
 			case N25PS_GROUPS: // reserved section start (no payload yet)
 			case N25PS_MOTIONS:// section start (no payload); motion blocks follow
 				break;

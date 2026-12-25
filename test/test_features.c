@@ -54,6 +54,9 @@ int main(void)
         n25dModel* v1m = n25dLoadFromMemory(v1, o);
         CHECK(v1m && v1m->nPartCount == 1, "tex-v1: genuine v1 file loads");
         CHECK(v1m && v1m->nPartCount == 1 && v1m->nPart[0].TextureID.id == 0, "tex-v1: tex defaults to 0");
+        CHECK(v1m && v1m->nPart[0].alpha_base == 1.0f && v1m->nPart[0].alpha_param_id == -1 &&
+              v1m->nPart[0].visible == 1 && n25dPartGetVisibility(v1m, 0) == 1,
+              "tex-v1: part render defaults");
         if (v1m) n25dModelFree(v1m);
         if (l) n25dModelFree(l);
     }

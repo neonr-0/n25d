@@ -103,6 +103,12 @@ struct n25dPart
 	int32_t pointcount; // Vertex count
 	n25dTexture TextureID; //Assigned texture
 	int32_t DrawOrder;
+	//Opacity: clamp01(alpha_base + (bound ? param_cur*scale + offset : 0)).
+	int32_t alpha_param_id; //-1 disables the optional param binding
+	float alpha_base;
+	float alpha_scale;
+	float alpha_offset;
+	int32_t visible; //0 hides the part; nonzero shows it
 	//Part coordinates (relative of model coordinate x,y)
 	float x;
 	float y;

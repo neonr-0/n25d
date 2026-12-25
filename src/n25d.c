@@ -44,6 +44,8 @@ n25dModel* n25dModelInit(n25dModel* p_n25dmodel, float width, float height);
 void n25dMeshNew(n25dPart* p_n25dPart, n25dMesh* p_n25Mesh, float x, float y, float width, float height);
 void n25dPartParamTransitionTransform(n25dPart* pPart, int32_t ParamID, float f_param);
 void n25dPartParamRotationTransform(n25dPart* pPart, n25dAffine* mRotation, float f_angle);
+static float n25dClamp01(float value);
+static void n25dPartApplyAlpha(n25dModel* p_n25dModel, int32_t partID);
 
 //Internal 2D affine helpers (file-local).
 //Convention: n25dAffineMul(out, a, b) computes out = a * b, meaning b is applied
@@ -150,6 +152,11 @@ int32_t n25dPartNew(n25dModel* p_n25dModel, n25dTexture in_texture, float x, flo
 	assert(p_n25dModel->nPartCount < p_n25dModel->nPartCount_max); //Part counter overflow
 
 	p_n25dModel->nPart[p_n25dModel->nPartCount].DrawOrder = 0; // default
+	p_n25dModel->nPart[p_n25dModel->nPartCount].alpha_base = 1.0f;
+	p_n25dModel->nPart[p_n25dModel->nPartCount].alpha_param_id = -1;
+	p_n25dModel->nPart[p_n25dModel->nPartCount].alpha_scale = 0.0f;
+	p_n25dModel->nPart[p_n25dModel->nPartCount].alpha_offset = 0.0f;
+	p_n25dModel->nPart[p_n25dModel->nPartCount].visible = 1;
 	p_n25dModel->nPart[p_n25dModel->nPartCount].TextureID = in_texture; // not assigned
 	p_n25dModel->nPart[p_n25dModel->nPartCount].pointcount = 6; //default 2 triangle sprite
 	p_n25dModel->nPart[p_n25dModel->nPartCount].x = p_n25dModel->x + x; //relative
@@ -178,6 +185,48 @@ int32_t n25dPartNew(n25dModel* p_n25dModel, n25dTexture in_texture, float x, flo
 
 	p_n25dModel->nPartCount++;
 	return p_n25dModel->nPartCount - 1;
+}
+int32_t n25dPartSetAlpha(n25dModel* p_n25dModel, int32_t n25dPartID, float base_alpha)
+{
+	if (p_n25dModel == NULL || p_n25dModel->nPart == NULL ||
+		n25dPartID < 0 || n25dPartID >= p_n25dModel->nPartCount || base_alpha != base_alpha)
+		return -1;
+	n25dPart* part = &p_n25dModel->nPart[n25dPartID];
+	part->alpha_base = n25dClamp01(base_alpha);
+	n25dPartApplyAlpha(p_n25dModel, n25dPartID);
+	return 0;
+}
+int32_t n25dPartSetAlphaParam(n25dModel* p_n25dModel, int32_t n25dPartID, int32_t paramID, float scale, float offset)
+{
+	if (p_n25dModel == NULL || p_n25dModel->nPart == NULL ||
+		n25dPartID < 0 || n25dPartID >= p_n25dModel->nPartCount ||
+		!isfinite(scale) || !isfinite(offset))
+		return -1;
+	if (paramID != -1 && (paramID < 0 || paramID >= p_n25dModel->nParamC || p_n25dModel->nParam == NULL))
+		return -1;
+	n25dPart* part = &p_n25dModel->nPart[n25dPartID];
+	part->alpha_param_id = paramID;
+	part->alpha_scale = (paramID == -1) ? 0.0f : scale;
+	part->alpha_offset = (paramID == -1) ? 0.0f : offset;
+	n25dPartApplyAlpha(p_n25dModel, n25dPartID);
+	return 0;
+}
+int32_t n25dPartSetVisibility(n25dModel* p_n25dModel, int32_t n25dPartID, int32_t visible)
+{
+	if (p_n25dModel == NULL || p_n25dModel->nPart == NULL ||
+		n25dPartID < 0 || n25dPartID >= p_n25dModel->nPartCount)
+		return -1;
+	n25dPart* part = &p_n25dModel->nPart[n25dPartID];
+	part->visible = visible ? 1 : 0;
+	n25dPartApplyAlpha(p_n25dModel, n25dPartID);
+	return 0;
+}
+int32_t n25dPartGetVisibility(n25dModel* p_n25dModel, int32_t n25dPartID)
+{
+	if (p_n25dModel == NULL || p_n25dModel->nPart == NULL ||
+		n25dPartID < 0 || n25dPartID >= p_n25dModel->nPartCount)
+		return -1;
+	return p_n25dModel->nPart[n25dPartID].visible ? 1 : 0;
 }
 void n25dPartSetUVTexture(n25dModel* p_n25dModel, int32_t n25dPartID, float u, float v, float u_end, float v_end)
 {
@@ -484,6 +533,8 @@ int32_t n25dGetTransformedVertexData(n25dModel* p_n25dModel, int32_t partID, flo
 {
 	if (p_n25dModel == NULL || partID < 0 || partID >= p_n25dModel->nPartCount)
 		return -1;
+	if (!p_n25dModel->nPart[partID].visible)
+		return 0;
 	n25dMesh* pMesh = &p_n25dModel->nPart[partID].n25dMeshTransform;
 	int32_t needed = pMesh->pointcount * 9;
 	if (out_data == NULL)
@@ -524,6 +575,32 @@ void* n25dMemoryDynHelper(void* MemPointer, size_t MemorySize, int32_t* MaximumM
 		else
 			return tmp;
 	}
+}
+static float n25dClamp01(float value)
+{
+	if (value != value || value <= 0.0f)
+		return 0.0f;
+	if (value >= 1.0f)
+		return 1.0f;
+	return value;
+}
+static void n25dPartApplyAlpha(n25dModel* p_n25dModel, int32_t partID)
+{
+	if (p_n25dModel == NULL || p_n25dModel->nPart == NULL ||
+		partID < 0 || partID >= p_n25dModel->nPartCount)
+		return;
+	n25dPart* part = &p_n25dModel->nPart[partID];
+	float opacity = part->alpha_base;
+	if (part->alpha_param_id >= 0 && part->alpha_param_id < p_n25dModel->nParamC &&
+		p_n25dModel->nParam != NULL)
+		opacity += p_n25dModel->nParam[part->alpha_param_id].param_cur * part->alpha_scale + part->alpha_offset;
+	opacity = part->visible ? n25dClamp01(opacity) : 0.0f;
+	n25dMesh* origin = &part->n25dMeshOrigin;
+	n25dMesh* transformed = &part->n25dMeshTransform;
+	if (origin->pointcount != transformed->pointcount || origin->a == NULL || transformed->a == NULL)
+		return;
+	for (int32_t i = 0; i < origin->pointcount; i++)
+		transformed->a[i] = n25dClamp01(origin->a[i] * opacity);
 }
 n25dTexture n25dTexture_ptr(void *ptr)
 {
@@ -635,6 +712,8 @@ void n25dModelApplyParams(n25dModel* p_n25dModel)
 	for (int32_t i = 0; i < p_n25dModel->nParamC; i++)
 		n25dModelTransformation(p_n25dModel, i, p_n25dModel->nParam[i].param_cur);
 	n25dModelTransformationEnd(p_n25dModel);
+	for (int32_t i = 0; i < p_n25dModel->nPartCount; i++)
+		n25dPartApplyAlpha(p_n25dModel, i);
 }
 
 int32_t n25dModelPoseNew(n25dModel* p_n25dModel, char* name, int32_t name_len)

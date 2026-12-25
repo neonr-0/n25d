@@ -85,6 +85,36 @@ void n25dModelSetName(n25dModel* p_n25dmodel, char* charA, int32_t charLen);
 //////////////////////////////////////////////////////////////////////////
 int32_t n25dPartNew(n25dModel* p_n25dModel, n25dTexture in_texture, float x, float y, float width, float height);
 //////////////////////////////////////////////////////////////////////////
+// n25dPartSetAlpha(n25dModel* p_n25dModel, int32_t n25dPartID, float base_alpha);
+// return 0 on success, -1 on failure
+// Sets the part's base alpha, clamped to [0,1]. NaN is rejected; infinities
+// clamp. The optional param binding is preserved. clamp01(x) is 0 for NaN or
+// x<=0, 1 for x>=1, otherwise x.
+// Rendered vertex alpha is clamp01(origin_alpha * part_opacity).
+//////////////////////////////////////////////////////////////////////////
+int32_t n25dPartSetAlpha(n25dModel* p_n25dModel, int32_t n25dPartID, float base_alpha);
+//////////////////////////////////////////////////////////////////////////
+// n25dPartSetAlphaParam(n25dModel* p_n25dModel, int32_t n25dPartID, int32_t paramID, float scale, float offset);
+// return 0 on success, -1 on failure
+// Binds part opacity to a named parameter: part_opacity =
+// clamp01(base_alpha + param_cur * scale + offset). paramID == -1 disables
+// the binding and clears scale/offset. Scale/offset must be finite. The binding
+// is evaluated by n25dModelApplyParams; setters also refresh alpha immediately.
+//////////////////////////////////////////////////////////////////////////
+int32_t n25dPartSetAlphaParam(n25dModel* p_n25dModel, int32_t n25dPartID, int32_t paramID, float scale, float offset);
+//////////////////////////////////////////////////////////////////////////
+// n25dPartSetVisibility(n25dModel* p_n25dModel, int32_t n25dPartID, int32_t visible);
+// return 0 on success, -1 on failure
+// Zero hides the part; any nonzero value shows it. Hiding also sets rendered
+// vertex alpha to zero. Showing restores alpha from the current bindings.
+//////////////////////////////////////////////////////////////////////////
+int32_t n25dPartSetVisibility(n25dModel* p_n25dModel, int32_t n25dPartID, int32_t visible);
+//////////////////////////////////////////////////////////////////////////
+// n25dPartGetVisibility(n25dModel* p_n25dModel, int32_t n25dPartID);
+// return 1 when visible, 0 when hidden, -1 on a bad model/part id
+//////////////////////////////////////////////////////////////////////////
+int32_t n25dPartGetVisibility(n25dModel* p_n25dModel, int32_t n25dPartID);
+//////////////////////////////////////////////////////////////////////////
 // n25dPartParamNew(n25dPart* pPart);
 // no return data
 //	parameters:
@@ -145,6 +175,7 @@ void n25dModelFree(n25dModel* p_n25dModel);
 //////////////////////////////////////////////////////////////////////////
 // n25dGetTransformedVertexData(n25dModel* p_n25dModel, int32_t partID, float* out_data, int32_t max_size);
 // returns number of floats written, required size in floats if out_data is NULL, -1 on error
+// For an invisible part, both size query and write return 0; out_data is untouched.
 //	parameters:
 //				p_n25dModel - pointer to allocated model
 //				partID - part ID

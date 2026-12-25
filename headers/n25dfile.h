@@ -34,7 +34,7 @@
 
 //Definitions
 #define n25dSignature 0xFE0D2525
-#define n25dVersionFile 2UL //v2: per-part texture id + named params (name_len + name + def/min/max) + poses + motions; Begin..EOF marker stream
+#define n25dVersionFile 2UL //v2: texture ids + named params/poses/motions + optional per-part render state; Begin..EOF marker stream
 #define MAX_BUFFER 15360 //15Kb initial buffer
 #define MAX_MODEL_NAME 8192
 
@@ -80,7 +80,13 @@ enum n25FileT
 	n25FileT_ModelGroup_next = 9,
 	n25FileT_ModelMotions = 10,   // section start (no payload) - always written
 	n25FileT_ModelMotion_next = 11, // one per motion block
-	n25FileT_EOF = 12,
+	// Optional v2 extension after motions, before EOF, for non-default render state.
+	// Omitted parts use base alpha 1, visible, no binding; baked vertex alpha is unchanged.
+	// Each block:
+	// part_id, base_alpha, visible, alpha_param_id, alpha_scale, alpha_offset.
+	n25FileT_ModelPartState = 12,
+	n25FileT_ModelPartState_next = 13,
+	n25FileT_EOF = 14,
 };
 
 //////////////////////////////////////////////////////////////////////////
