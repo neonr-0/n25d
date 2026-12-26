@@ -6,8 +6,19 @@
 static int fails = 0;
 #define CHECK(cond, msg) do { if (cond) printf("PASS %s\n", msg); else { printf("FAIL %s\n", msg); fails++; } } while (0)
 
+static int malloc_calls = 0;
+static int fail_malloc_at = -1;
 static int realloc_calls = 0;
 static int fail_realloc_at = -1;
+
+void* __real_malloc(size_t size);
+void* __wrap_malloc(size_t size)
+{
+	int call = malloc_calls++;
+	if (call == fail_malloc_at)
+		return NULL;
+	return __real_malloc(size);
+}
 
 void* __real_realloc(void* ptr, size_t size);
 void* __wrap_realloc(void* ptr, size_t size)
@@ -43,6 +54,94 @@ int main(void)
 	CHECK(realloc_calls >= 2, "oom: failure injected on a later grow");
 	n25dModelFree(m);
 	CHECK(1, "oom: model free after failed save");
+
+	{
+		n25dModel* motion = n25dModelNew(10, 10);
+		int32_t param = n25dModelParamNew(motion, "NPARAM_OOM", 10, 0.0f, -1.0f, 1.0f);
+		int32_t mo = n25dModelMotionNew(motion, "NMOTION_OOM", 11);
+		int32_t i, ok = 1;
+		n25dMotionCurve* curves;
+		n25dMotionKey* keys;
+		n25dMotion* motions;
+		CHECK(param == 0 && mo == 0, "oom: motion fixture created");
+		if (param < 0 || mo < 0)
+		{
+			n25dModelFree(motion);
+			return 1;
+		}
+
+		malloc_calls = 0;
+		fail_malloc_at = 0;
+		CHECK(n25dModelMotionAddCurve(motion, mo, param) == -1,
+			"oom: initial curve allocation failure returned");
+		fail_malloc_at = -1;
+		CHECK(motion->nMotion[mo].curves == NULL && motion->nMotion[mo].curveCMAX == 0,
+			"oom: failed initial allocation leaves capacity unchanged");
+		CHECK(n25dModelMotionAddCurve(motion, mo, param) == 0,
+			"oom: initial curve allocation retries");
+		for (i = 1; i < MAX_ALLOC_N25D_MOTION_CURVES; i++)
+			if (n25dModelMotionAddCurve(motion, mo, param) != i)
+				ok = 0;
+		CHECK(ok, "oom: curve capacity filled");
+		CHECK(n25dModelMotionCurveAddKey(motion, mo, 0, 0.0f, 0.0f) == 0,
+			"oom: first curve key added");
+		curves = motion->nMotion[mo].curves;
+
+		realloc_calls = 0;
+		fail_realloc_at = 0;
+		CHECK(n25dModelMotionAddCurve(motion, mo, param) == -1,
+			"oom: curve growth failure returned");
+		fail_realloc_at = -1;
+		CHECK(motion->nMotion[mo].curves == curves && motion->nMotion[mo].curveC == MAX_ALLOC_N25D_MOTION_CURVES &&
+			motion->nMotion[mo].curves[0].keyC == 1,
+			"oom: failed curve growth preserves the old array");
+		CHECK(n25dModelMotionAddCurve(motion, mo, param) == MAX_ALLOC_N25D_MOTION_CURVES,
+			"oom: curve growth retries");
+		curves = motion->nMotion[mo].curves;
+
+		for (i = 1; i < MAX_ALLOC_N25D_MOTION_KEYS; i++)
+			if (n25dModelMotionCurveAddKey(motion, mo, 0, (float)i, (float)i) != 0)
+				ok = 0;
+		CHECK(ok && motion->nMotion[mo].curves[0].keyC == MAX_ALLOC_N25D_MOTION_KEYS,
+			"oom: key capacity filled");
+		keys = motion->nMotion[mo].curves[0].keys;
+		realloc_calls = 0;
+		fail_realloc_at = 0;
+		CHECK(n25dModelMotionCurveAddKey(motion, mo, 0, (float)MAX_ALLOC_N25D_MOTION_KEYS,
+			(float)MAX_ALLOC_N25D_MOTION_KEYS) == -1, "oom: key growth failure returned");
+		fail_realloc_at = -1;
+		CHECK(motion->nMotion[mo].curves[0].keys == keys &&
+			motion->nMotion[mo].curves[0].keyC == MAX_ALLOC_N25D_MOTION_KEYS &&
+			keys[MAX_ALLOC_N25D_MOTION_KEYS - 1].time == (float)(MAX_ALLOC_N25D_MOTION_KEYS - 1),
+			"oom: failed key growth preserves the old array");
+		CHECK(n25dModelMotionCurveAddKey(motion, mo, 0, (float)MAX_ALLOC_N25D_MOTION_KEYS,
+			(float)MAX_ALLOC_N25D_MOTION_KEYS) == 0, "oom: key growth retries");
+
+		ok = 1;
+		for (i = 1; i < MAX_ALLOC_N25D_MOTIONS; i++)
+			if (n25dModelMotionNew(motion, "NMOTION_OOM", 11) != i)
+				ok = 0;
+		CHECK(ok && motion->nMotionC == MAX_ALLOC_N25D_MOTIONS &&
+			motion->nMotionCMAX == MAX_ALLOC_N25D_MOTIONS,
+			"oom: motion capacity filled");
+		motions = motion->nMotion;
+		realloc_calls = 0;
+		fail_realloc_at = 0;
+		CHECK(n25dModelMotionNew(motion, "NMOTION_GROW", 12) == -1,
+			"oom: motion growth failure returned");
+		fail_realloc_at = -1;
+		CHECK(motion->nMotion != NULL && motion->nMotion == motions &&
+			motion->nMotionC == MAX_ALLOC_N25D_MOTIONS &&
+			motion->nMotionCMAX == MAX_ALLOC_N25D_MOTIONS &&
+			n25dModelGetMotionID(motion, "NMOTION_OOM", 11) == 0 &&
+			motion->nMotion[0].curves == curves &&
+			motion->nMotion[0].curves[0].keyC == MAX_ALLOC_N25D_MOTION_KEYS + 1,
+			"oom: failed motion growth preserves old array and motions");
+		if (motion->nMotion == motions)
+			CHECK(n25dModelMotionNew(motion, "NMOTION_GROW", 12) == MAX_ALLOC_N25D_MOTIONS,
+				"oom: motion growth retries");
+		n25dModelFree(motion);
+	}
 
 	if (fails == 0)
 	{

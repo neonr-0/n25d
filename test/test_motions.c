@@ -210,6 +210,26 @@ int main(void)
 		CHECK(n25dMotionCurveValueAt(m, mo4, c4, 2.0f) == 10.0f, "bezier: final segment holds end after last key");
 		n25dModelFree(m);
 	}
+	// 6b. Finite extreme controls and endpoints must not overflow to NaN samples
+	{
+		n25dModel* m = n25dModelNew(10, 10);
+		int32_t p = n25dModelParamNew(m, "NPARAM_T", 8, 0.0f, -3e38f, 3e38f);
+		int32_t mo = n25dModelMotionNew(m, "NMOTION_EXTREME", 15);
+		int32_t c = n25dModelMotionAddCurve(m, mo, p);
+		n25dModelMotionCurveAddKey(m, mo, c, 0.0f, 0.0f);
+		n25dModelMotionCurveAddKey(m, mo, c, 1.0f, 1.0f);
+		n25dModelMotionCurveKeySetEase(m, mo, c, 0, (int32_t)N25EASE_BEZIER,
+			3e38f, 3e38f, 3e38f, 3e38f);
+		CHECK(isfinite((double)n25dMotionCurveValueAt(m, mo, c, 0.5f)),
+			"bezier: large finite controls produce a finite sample");
+		int32_t linear = n25dModelMotionAddCurve(m, mo, p);
+		n25dModelMotionCurveAddKey(m, mo, linear, 0.0f, -3e38f);
+		n25dModelMotionCurveAddKey(m, mo, linear, 1.0f, 3e38f);
+		float mid = n25dMotionCurveValueAt(m, mo, linear, 0.5f);
+		CHECK(isfinite((double)mid) && fabsf(mid) < 1.0f,
+			"interp: extreme endpoint interpolation stays finite");
+		n25dModelFree(m);
+	}
 	// 7. Playback: SampleMotion sets target params (clamped) and recomputes
 	{
 		n25dModel* m = n25dModelNew(10, 10);
@@ -624,9 +644,12 @@ int main(void)
 		n25dModelMotionCurveAddKey(m, mo, c, -2.0f, 0.0f);
 		n25dModelMotionCurveAddKey(m, mo, c, -0.5f, 1.0f);
 		CHECK(n25dMotionGetDuration(m, mo) == -0.5f, "robust: all-negative key times -> duration = max key time (-0.5)");
-		//NaN key time rejected at authoring
+		//Non-finite key times rejected at authoring
 		int32_t mo2 = n25dModelMotionNew(m, "NMOTION_NAN", 11);
 		int32_t c2 = n25dModelMotionAddCurve(m, mo2, p0);
+		CHECK(n25dModelMotionCurveAddKey(m, mo2, c2, -INFINITY, 0.5f) == -1, "robust: -infinity key time rejected at authoring");
+		CHECK(n25dModelMotionCurveAddKey(m, mo2, c2, INFINITY, 0.5f) == -1, "robust: +infinity key time rejected at authoring");
+		CHECK(m->nMotion[mo2].curves[0].keyC == 0, "robust: non-finite key times are not stored");
 		CHECK(n25dModelMotionCurveAddKey(m, mo2, c2, nanf(""), 0.5f) == -1, "robust: NaN key time rejected at authoring");
 		//NaN key time rejected at load
 		int8_t buf[256];

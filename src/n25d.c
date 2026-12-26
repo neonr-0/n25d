@@ -585,8 +585,10 @@ void* n25dMemoryDynHelper(void* MemPointer, size_t MemorySize, int32_t* MaximumM
 {
 	if (MemPointer == NULL)
 	{
-		*MaximumMemory = MemoryStep;
-		return malloc((*MaximumMemory) * MemorySize);
+		void* tmp = malloc(MemoryStep * MemorySize);
+		if (tmp != NULL)
+			*MaximumMemory = MemoryStep;
+		return tmp;
 	}
 	else
 	{
@@ -894,11 +896,21 @@ int32_t n25dModelMotionNew(n25dModel* p_n25dModel, char* name, int32_t name_len)
 	if (name_len < 0 || name_len > (int32_t)MAX_MOTION_NAME || (name_len > 0 && name == NULL))
 		return -1;
 	if (p_n25dModel->nMotion == NULL)//allocate memory
-		p_n25dModel->nMotion = n25dMemoryDynHelper(p_n25dModel->nMotion, sizeof(n25dMotion),
+	{
+		n25dMotion* grown = n25dMemoryDynHelper(p_n25dModel->nMotion, sizeof(n25dMotion),
 			&p_n25dModel->nMotionCMAX, MAX_ALLOC_N25D_MOTIONS);
+		if (grown == NULL)
+			return -1;
+		p_n25dModel->nMotion = grown;
+	}
 	if (p_n25dModel->nMotionC == p_n25dModel->nMotionCMAX)//Allocate more memory if need
-		p_n25dModel->nMotion = n25dMemoryDynHelper(p_n25dModel->nMotion, sizeof(n25dMotion),
+	{
+		n25dMotion* grown = n25dMemoryDynHelper(p_n25dModel->nMotion, sizeof(n25dMotion),
 			&p_n25dModel->nMotionCMAX, MAX_ALLOC_N25D_MOTIONS);
+		if (grown == NULL)
+			return -1;
+		p_n25dModel->nMotion = grown;
+	}
 	if (p_n25dModel->nMotion == NULL) return -1;
 
 	//Initialize the new motion slot (append-only: index nMotionC is never reused)
@@ -932,8 +944,13 @@ int32_t n25dModelMotionAddCurve(n25dModel* p_n25dModel, int32_t motionID, int32_
 		return -1;
 	n25dMotion* mo = &p_n25dModel->nMotion[motionID];
 	if (mo->curveC == mo->curveCMAX)//Allocate more memory if need
-		mo->curves = n25dMemoryDynHelper(mo->curves, sizeof(n25dMotionCurve),
+	{
+		n25dMotionCurve* grown = n25dMemoryDynHelper(mo->curves, sizeof(n25dMotionCurve),
 			&mo->curveCMAX, MAX_ALLOC_N25D_MOTION_CURVES);
+		if (grown == NULL)
+			return -1;
+		mo->curves = grown;
+	}
 	if (mo->curves == NULL)
 		return -1;
 	n25dMotionCurve* c = &mo->curves[mo->curveC];
@@ -956,16 +973,20 @@ int32_t n25dModelMotionCurveAddKey(n25dModel* p_n25dModel, int32_t motionID,
 	if (curveIndex < 0 || curveIndex >= mo->curveC)
 		return -1;
 	n25dMotionCurve* c = &mo->curves[curveIndex];
-	//Reject a non-finite key time: NaN slips past the sorted check below (NaN
-	//compares false both ways) and would break the sampler's binary search.
-	if (time != time)
+	//Reject NaN and infinities: both break sorted keys and interpolation.
+	if (!isfinite((double)time))
 		return -1;
 	//Keys stay sorted: reject a key earlier than the current last key
 	if (c->keyC > 0 && time < c->keys[c->keyC - 1].time)
 		return -1;
 	if (c->keyC == c->keyCMAX)//Allocate more memory if need
-		c->keys = n25dMemoryDynHelper(c->keys, sizeof(n25dMotionKey),
+	{
+		n25dMotionKey* grown = n25dMemoryDynHelper(c->keys, sizeof(n25dMotionKey),
 			&c->keyCMAX, MAX_ALLOC_N25D_MOTION_KEYS);
+		if (grown == NULL)
+			return -1;
+		c->keys = grown;
+	}
 	if (c->keys == NULL)
 		return -1;
 	c->keys[c->keyC].time = time;
@@ -1096,45 +1117,46 @@ float n25dMotionGetDuration(n25dModel* p_n25dModel, int32_t motionID)
 
 //Cubic bezier solve as in CSS/WebKit: P0=(0,0), P3=(1,1), control points
 //(x1,y1),(x2,y2). Newton iteration on x(u) == t with a bisection fallback.
-static float n25dBezierSolveU(float x1, float x2, float t)
+//Double intermediates keep finite float controls from overflowing to NaN.
+static double n25dBezierSolveU(double x1, double x2, double t)
 {
-	float Ax = 3.0f * x1;
-	float Bx = 3.0f * (x2 - x1) - Ax;
-	float Cx = 1.0f - Ax - Bx;
-	float u = t;
+	double Ax = 3.0 * x1;
+	double Bx = 3.0 * (x2 - x1) - Ax;
+	double Cx = 1.0 - Ax - Bx;
+	double u = t;
 	int converged = 0;
 	for (int i = 0; i < 8; i++)
 	{
-		float bx = ((Cx * u + Bx) * u + Ax) * u - t;
-		if (fabsf(bx) < 1e-6f) { converged = 1; break; } // converged
-		float dx = (3.0f * Cx * u + 2.0f * Bx) * u + Ax;
-		if (fabsf(dx) < 1e-6f) break; // flat slope -> bisection fallback
+		double bx = ((Cx * u + Bx) * u + Ax) * u - t;
+		if (fabs(bx) < 1e-6) { converged = 1; break; } // converged
+		double dx = (3.0 * Cx * u + 2.0 * Bx) * u + Ax;
+		if (fabs(dx) < 1e-6) break; // flat slope -> bisection fallback
 		u -= bx / dx;
-		if (u < 0.0f) u = 0.0f;
-		else if (u > 1.0f) u = 1.0f;
+		if (u < 0.0) u = 0.0;
+		else if (u > 1.0) u = 1.0;
 	}
 	if (!converged) // Newton did not converge (slope break or 8 iters) -> bisect
 	{
-		float lo = 0.0f, hi = 1.0f;
+		double lo = 0.0, hi = 1.0;
 		for (int i = 0; i < 32; i++)
 		{
-			u = (lo + hi) * 0.5f;
-			float bx = ((Cx * u + Bx) * u + Ax) * u;
-			if (fabsf(bx - t) < 1e-6f) break;
+			u = (lo + hi) * 0.5;
+			double bx = ((Cx * u + Bx) * u + Ax) * u;
+			if (fabs(bx - t) < 1e-6) break;
 			if (bx < t) lo = u; else hi = u;
 		}
 	}
 	return u;
 }
 
-static float n25dBezierEase(float x1, float y1, float x2, float y2, float t)
+static double n25dBezierEase(double x1, double y1, double x2, double y2, double t)
 {
-	if (t <= 0.0f) return 0.0f;
-	if (t >= 1.0f) return 1.0f;
-	float u = n25dBezierSolveU(x1, x2, t);
-	float Ay = 3.0f * y1;
-	float By = 3.0f * (y2 - y1) - Ay;
-	float Cy = 1.0f - Ay - By;
+	if (t <= 0.0) return 0.0;
+	if (t >= 1.0) return 1.0;
+	double u = n25dBezierSolveU(x1, x2, t);
+	double Ay = 3.0 * y1;
+	double By = 3.0 * (y2 - y1) - Ay;
+	double Cy = 1.0 - Ay - By;
 	return ((Cy * u + By) * u + Ay) * u;
 }
 
@@ -1173,12 +1195,12 @@ float n25dMotionCurveValueAt(n25dModel* p_n25dModel, int32_t motionID,
 	float v0 = c->keys[lo].value;
 	float t1 = c->keys[lo + 1].time;
 	float v1 = c->keys[lo + 1].value;
-	float span = t1 - t0;
-	float frac = (span <= 0.0f) ? 1.0f : (time - t0) / span;
-	float eased = (c->keys[lo].ease == (int32_t)N25EASE_BEZIER)
+	double span = (double)t1 - (double)t0;
+	double frac = (span <= 0.0) ? 1.0 : ((double)time - (double)t0) / span;
+	double eased = (c->keys[lo].ease == (int32_t)N25EASE_BEZIER)
 		? n25dBezierEase(c->keys[lo].bz[0], c->keys[lo].bz[1], c->keys[lo].bz[2], c->keys[lo].bz[3], frac)
 		: frac;
-	return v0 + (v1 - v0) * eased;
+	return (float)((double)v0 + ((double)v1 - (double)v0) * eased);
 }
 
 void n25dModelSampleMotion(n25dModel* p_n25dModel, int32_t motionID, float time)
