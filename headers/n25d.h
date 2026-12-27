@@ -50,6 +50,9 @@
 #define MAX_ALLOC_N25D_MOTION_CURVES 8
 #define MAX_ALLOC_N25D_MOTION_KEYS 16
 #define N25D_MAX_MORPH_KEYS 65536
+#define N25D_INSTANCE_MAX_QUEUE 64 // waiting motion IDs per instance
+
+typedef struct n25dInstance n25dInstance;
 
 //////////////////////////////////////////////////////////////////////////
 // n25dModelNew(float width, float height);
@@ -462,6 +465,41 @@ float   n25dMotionCurveValueAt(n25dModel* p_n25dModel, int32_t motionID,
 //	clock (looping/fading wrap `time` before calling).
 //////////////////////////////////////////////////////////////////////////
 void    n25dModelSampleMotion(n25dModel* p_n25dModel, int32_t motionID, float time);
+
+// Instance state is runtime-only. Successful n25dInstanceNew takes ownership of
+// model; use one distinct model per instance and do not free it separately.
+// On allocation failure, ownership remains with the caller.
+n25dInstance* n25dInstanceNew(n25dModel* model);
+// NULL-safe. Frees instance, its queue state, and its owned model.
+void n25dInstanceFree(n25dInstance* instance);
+// Borrowed model pointer; NULL on a NULL instance. Valid until instance free.
+n25dModel* n25dInstanceGetModel(n25dInstance* instance);
+
+// Start/restart motion at time 0. Queue entries are preserved.
+int32_t n25dInstancePlay(n25dInstance* instance, int32_t motionID);
+// Pause freezes clocks and transition weights across queue advancement.
+// Resume/Play explicitly resume; NULL-safe.
+void n25dInstancePause(n25dInstance* instance);
+void n25dInstanceResume(n25dInstance* instance);
+// Seek the active (newest) clock. Outgoing crossfade clock is unchanged.
+// Negative times clamp to 0; positive durations wrap only when loop is on.
+int32_t n25dInstanceSeek(n25dInstance* instance, float time);
+// Apply loop setting to active, outgoing, and queued motions. NULL-safe.
+void n25dInstanceSetLoop(n25dInstance* instance, int32_t loop);
+// Fade active motion from current bus values over duration seconds.
+// duration == 0 samples immediately. A new transition requires no active one.
+int32_t n25dInstanceFade(n25dInstance* instance, float duration);
+// Fade active motion to captured bus values, then complete it and advance queue.
+int32_t n25dInstanceFadeOut(n25dInstance* instance, float duration);
+// Crossfade active motion to motionID over duration seconds. Both motions
+// keep independent clocks and use normalized weights. duration == 0 switches now.
+int32_t n25dInstanceCrossfade(n25dInstance* instance, int32_t motionID, float duration);
+// Append a waiting motion; starts immediately when idle. Full/invalid -> -1.
+int32_t n25dInstanceQueue(n25dInstance* instance, int32_t motionID);
+// Advance by finite nonnegative dt. Completion carries leftover time into queue,
+// including when motion completion ends a fade or crossfade early.
+// Invalid dt is ignored. NULL-safe.
+void n25dInstanceUpdate(n25dInstance* instance, float dt);
 
 //////////////////////////////////////////////////////////////////////////
 // n25dPartSetParamVertexPos(n25dModel* p_n25dModel, int32_t n25dPartID, int32_t ParamID, int32_t Key, int32_t v, float x, float y);

@@ -50,6 +50,28 @@ static int32_t n25dPartPwlTransform(n25dPart* pPart, const n25dMeshPwlTrack* tra
 static float n25dClamp01(float value);
 static void n25dPartApplyAlpha(n25dModel* p_n25dModel, int32_t partID);
 
+struct n25dInstance
+{
+	n25dModel* model;
+	int32_t active;
+	float time;
+	int32_t outgoing;
+	float outgoing_time;
+	int32_t transition; // 0 none, 1 fade in, 2 crossfade, 3 fade out
+	double transition_elapsed;
+	double transition_duration;
+	int32_t playing;
+	int32_t paused; // explicit pause survives Stop/StartNext
+	int32_t loop;
+	float* base_values;
+	int32_t base_capacity;
+	int32_t base_count;
+	int32_t base_valid;
+	int32_t queue[N25D_INSTANCE_MAX_QUEUE];
+	int32_t queue_head;
+	int32_t queue_count;
+};
+
 //Internal 2D affine helpers (file-local).
 //Convention: n25dAffineMul(out, a, b) computes out = a * b, meaning b is applied
 //first, then a, so (a*b)*p == a*(b*p).
@@ -1230,6 +1252,505 @@ void n25dModelSampleMotion(n25dModel* p_n25dModel, int32_t motionID, float time)
 	}
 	n25dModelApplyParams(p_n25dModel);
 }
+
+// Independent playback instance section. Each instance owns one model and all clocks.
+static int32_t n25dInstanceMotionValid(n25dInstance* instance, int32_t motionID)
+{
+	return instance != NULL && instance->model != NULL &&
+		instance->model->nMotion != NULL && motionID >= 0 &&
+		motionID < instance->model->nMotionC;
+}
+
+static float n25dInstanceDuration(n25dInstance* instance, int32_t motionID)
+{
+	if (!n25dInstanceMotionValid(instance, motionID))
+		return 0.0f;
+	float duration = n25dMotionGetDuration(instance->model, motionID);
+	if (!isfinite((double)duration) || duration <= 0.0f)
+		return 0.0f;
+	return duration;
+}
+
+static int32_t n25dInstanceReserveBase(n25dInstance* instance)
+{
+	int32_t count = instance->model->nParamC;
+	if (count < 0 || (count > 0 && instance->model->nParam == NULL))
+		return 0;
+	if (count <= instance->base_capacity)
+		return 1;
+	if ((size_t)count > SIZE_MAX / sizeof(float))
+		return 0;
+	float* grown = (float*)realloc(instance->base_values, (size_t)count * sizeof(float));
+	if (grown == NULL)
+		return 0;
+	instance->base_values = grown;
+	instance->base_capacity = count;
+	return 1;
+}
+
+static int32_t n25dInstanceCaptureBase(n25dInstance* instance)
+{
+	if (!n25dInstanceReserveBase(instance))
+		return 0;
+	for (int32_t i = 0; i < instance->model->nParamC; i++)
+		instance->base_values[i] = instance->model->nParam[i].param_cur;
+	instance->base_count = instance->model->nParamC;
+	instance->base_valid = 1;
+	return 1;
+}
+
+static int32_t n25dInstanceExtendBase(n25dInstance* instance)
+{
+	int32_t old_count = instance->base_count;
+	if (!n25dInstanceReserveBase(instance))
+		return 0;
+	if (instance->base_valid && instance->model->nParamC > old_count)
+	{
+		for (int32_t i = old_count; i < instance->model->nParamC; i++)
+			instance->base_values[i] = instance->model->nParam[i].param_cur;
+	}
+	if (instance->base_valid)
+		instance->base_count = instance->model->nParamC;
+	return 1;
+}
+
+// Blend from a snapshot for params missing from either side. Params owned by
+// neither side are not written. Curve order matches n25dModelSampleMotion.
+static void n25dInstanceWriteBlend(n25dInstance* instance, double weight)
+{
+	if (instance == NULL || !instance->base_valid ||
+		!n25dInstanceMotionValid(instance, instance->active))
+		return;
+	if (!n25dInstanceExtendBase(instance))
+		return;
+	if (!(weight >= 0.0))
+		weight = 0.0;
+	if (weight > 1.0)
+		weight = 1.0;
+	double old_weight = 1.0 - weight;
+	int32_t old_id = instance->outgoing;
+	int32_t new_id = instance->active;
+	float old_time = instance->outgoing_time;
+	float new_time = instance->time;
+	if (instance->transition == 3)
+	{
+		old_id = instance->active;
+		old_time = instance->time;
+		new_id = -1;
+	}
+	n25dMotion* old_motion = NULL;
+	if (n25dInstanceMotionValid(instance, old_id))
+		old_motion = &instance->model->nMotion[old_id];
+	n25dMotion* new_motion = NULL;
+	if (n25dInstanceMotionValid(instance, new_id))
+		new_motion = &instance->model->nMotion[new_id];
+	for (int32_t i = 0; i < instance->model->nParamC; i++)
+	{
+		float old_value = instance->base_values[i];
+		float new_value = instance->base_values[i];
+		int32_t old_owned = 0;
+		int32_t new_owned = 0;
+		if (old_motion != NULL)
+		{
+			for (int32_t c = 0; c < old_motion->curveC; c++)
+			{
+				n25dMotionCurve* curve = &old_motion->curves[c];
+				if (curve->param_id == i)
+				{
+					old_value = n25dMotionCurveValueAt(instance->model, old_id, c, old_time);
+					old_owned = 1;
+				}
+			}
+		}
+		if (new_motion != NULL)
+		{
+			for (int32_t c = 0; c < new_motion->curveC; c++)
+			{
+				n25dMotionCurve* curve = &new_motion->curves[c];
+				if (curve->param_id == i)
+				{
+					new_value = n25dMotionCurveValueAt(instance->model, new_id, c, new_time);
+					new_owned = 1;
+				}
+			}
+		}
+		if (!old_owned && !new_owned)
+			continue;
+		double value;
+		if (weight <= 0.0)
+			value = (double)old_value;
+		else if (weight >= 1.0)
+			value = (double)new_value;
+		else
+			value = old_weight * (double)old_value + weight * (double)new_value;
+		n25dModelSetParam(instance->model, i, (float)value);
+	}
+	n25dModelApplyParams(instance->model);
+}
+
+static void n25dInstanceSampleActive(n25dInstance* instance)
+{
+	if (n25dInstanceMotionValid(instance, instance->active))
+		n25dModelSampleMotion(instance->model, instance->active, instance->time);
+}
+
+static void n25dInstanceStop(n25dInstance* instance)
+{
+	instance->active = -1;
+	instance->time = 0.0f;
+	instance->outgoing = -1;
+	instance->outgoing_time = 0.0f;
+	instance->transition = 0;
+	instance->transition_elapsed = 0.0;
+	instance->transition_duration = 0.0;
+	instance->base_count = 0;
+	instance->base_valid = 0;
+	instance->playing = 0;
+}
+
+static int32_t n25dInstanceStartNext(n25dInstance* instance)
+{
+	while (instance->queue_count > 0)
+	{
+		int32_t id = instance->queue[instance->queue_head];
+		instance->queue_head = (instance->queue_head + 1) % N25D_INSTANCE_MAX_QUEUE;
+		instance->queue_count--;
+		if (!n25dInstanceMotionValid(instance, id))
+			continue;
+		instance->active = id;
+		instance->time = 0.0f;
+		instance->outgoing = -1;
+		instance->outgoing_time = 0.0f;
+		instance->transition = 0;
+		instance->transition_elapsed = 0.0;
+		instance->transition_duration = 0.0;
+		instance->base_valid = 0;
+		instance->playing = instance->paused ? 0 : 1;
+		return 1;
+	}
+	n25dInstanceStop(instance);
+	return 0;
+}
+
+// Advance one clock. Positive durations alone wrap. Non-looping clocks hold at
+// duration and return the unused dt; zero/negative durations complete at time 0.
+static double n25dInstanceAdvanceClock(n25dInstance* instance, int32_t motionID,
+	float* clock, double dt, int32_t* completed)
+{
+	float duration = n25dInstanceDuration(instance, motionID);
+	*completed = 0;
+	if (dt < 0.0)
+		dt = 0.0;
+	if (duration <= 0.0f)
+	{
+		*clock = 0.0f;
+		*completed = 1;
+		return dt;
+	}
+	if (instance->loop)
+	{
+		double next = (double)*clock + dt;
+		*clock = (float)fmod(next, (double)duration);
+		return 0.0;
+	}
+	double left = (double)duration - (double)*clock;
+	if (left <= 0.0)
+	{
+		*clock = duration;
+		*completed = 1;
+		return dt;
+	}
+	if (dt >= left)
+	{
+		*clock = duration;
+		*completed = 1;
+		return dt - left;
+	}
+	*clock = (float)((double)*clock + dt);
+	return 0.0;
+}
+
+static void n25dInstanceProcessActive(n25dInstance* instance, double dt)
+{
+	while (instance->active >= 0)
+	{
+		if (!n25dInstanceMotionValid(instance, instance->active))
+		{
+			n25dInstanceStop(instance);
+			return;
+		}
+		int32_t completed = 0;
+		double left = n25dInstanceAdvanceClock(instance, instance->active, &instance->time,
+			dt, &completed);
+		if (!completed)
+		{
+			n25dInstanceSampleActive(instance);
+			return;
+		}
+		n25dInstanceSampleActive(instance);
+		dt = left;
+		if (!n25dInstanceStartNext(instance))
+			return;
+	}
+}
+
+n25dInstance* n25dInstanceNew(n25dModel* model)
+{
+	if (model == NULL)
+		return NULL;
+	n25dInstance* instance = (n25dInstance*)calloc(1, sizeof(n25dInstance));
+	if (instance == NULL)
+		return NULL;
+	instance->model = model;
+	instance->active = -1;
+	instance->outgoing = -1;
+	return instance;
+}
+
+void n25dInstanceFree(n25dInstance* instance)
+{
+	if (instance == NULL)
+		return;
+	free(instance->base_values);
+	n25dModelFree(instance->model);
+	free(instance);
+}
+
+n25dModel* n25dInstanceGetModel(n25dInstance* instance)
+{
+	return instance == NULL ? NULL : instance->model;
+}
+
+int32_t n25dInstancePlay(n25dInstance* instance, int32_t motionID)
+{
+	if (!n25dInstanceMotionValid(instance, motionID))
+		return -1;
+	n25dInstanceStop(instance);
+	instance->active = motionID;
+	instance->paused = 0;
+	instance->playing = 1;
+	n25dInstanceSampleActive(instance);
+	return 0;
+}
+
+void n25dInstancePause(n25dInstance* instance)
+{
+	if (instance != NULL)
+	{
+		instance->paused = 1;
+		instance->playing = 0;
+	}
+}
+
+void n25dInstanceResume(n25dInstance* instance)
+{
+	if (instance == NULL)
+		return;
+	instance->paused = 0;
+	if (n25dInstanceMotionValid(instance, instance->active))
+		instance->playing = 1;
+}
+
+int32_t n25dInstanceSeek(n25dInstance* instance, float time)
+{
+	if (instance == NULL || !n25dInstanceMotionValid(instance, instance->active) ||
+		!isfinite((double)time))
+		return -1;
+	float duration = n25dInstanceDuration(instance, instance->active);
+	if (duration <= 0.0f || time <= 0.0f)
+		instance->time = 0.0f;
+	else if (instance->loop && time >= duration)
+		instance->time = (float)fmod((double)time, (double)duration);
+	else if (time >= duration)
+		instance->time = duration;
+	else
+		instance->time = time;
+	if (instance->transition != 0)
+	{
+		double weight = instance->transition_duration > 0.0
+			? instance->transition_elapsed / instance->transition_duration : 1.0;
+		n25dInstanceWriteBlend(instance, weight);
+	}
+	else
+		n25dInstanceSampleActive(instance);
+	return 0;
+}
+
+void n25dInstanceSetLoop(n25dInstance* instance, int32_t loop)
+{
+	if (instance != NULL)
+		instance->loop = loop != 0;
+}
+
+int32_t n25dInstanceFade(n25dInstance* instance, float duration)
+{
+	if (instance == NULL || !n25dInstanceMotionValid(instance, instance->active) ||
+		instance->transition != 0 || !isfinite((double)duration) || duration < 0.0f)
+		return -1;
+	if (duration == 0.0f)
+	{
+		n25dInstanceSampleActive(instance);
+		return 0;
+	}
+	if (!n25dInstanceCaptureBase(instance))
+		return -1;
+	instance->outgoing = -1;
+	instance->outgoing_time = 0.0f;
+	instance->transition = 1;
+	instance->transition_elapsed = 0.0;
+	instance->transition_duration = (double)duration;
+	n25dInstanceWriteBlend(instance, 0.0);
+	return 0;
+}
+
+int32_t n25dInstanceFadeOut(n25dInstance* instance, float duration)
+{
+	if (instance == NULL || !n25dInstanceMotionValid(instance, instance->active) ||
+		instance->transition != 0 || !isfinite((double)duration) || duration < 0.0f)
+		return -1;
+	if (!n25dInstanceCaptureBase(instance))
+		return -1;
+	instance->outgoing = -1;
+	instance->outgoing_time = 0.0f;
+	instance->transition = 3;
+	instance->transition_elapsed = 0.0;
+	instance->transition_duration = (double)duration;
+	if (duration == 0.0f)
+	{
+		n25dInstanceWriteBlend(instance, 1.0);
+		instance->transition = 0;
+		instance->transition_elapsed = 0.0;
+		instance->transition_duration = 0.0;
+		instance->base_valid = 0;
+		if (instance->queue_count > 0)
+		{
+			if (n25dInstanceStartNext(instance))
+				n25dInstanceSampleActive(instance);
+		}
+		else
+			n25dInstanceStop(instance);
+	}
+	else
+		n25dInstanceWriteBlend(instance, 0.0);
+	return 0;
+}
+
+int32_t n25dInstanceCrossfade(n25dInstance* instance, int32_t motionID, float duration)
+{
+	if (instance == NULL || !n25dInstanceMotionValid(instance, instance->active) ||
+		!n25dInstanceMotionValid(instance, motionID) || instance->transition != 0 ||
+		!isfinite((double)duration) || duration < 0.0f)
+		return -1;
+	int32_t old_motion = instance->active;
+	float old_time = instance->time;
+	if (!n25dInstanceCaptureBase(instance))
+		return -1;
+	instance->outgoing = old_motion;
+	instance->outgoing_time = old_time;
+	instance->active = motionID;
+	instance->time = 0.0f;
+	instance->transition = 2;
+	instance->transition_elapsed = 0.0;
+	instance->transition_duration = (double)duration;
+	if (duration == 0.0f)
+	{
+		n25dInstanceWriteBlend(instance, 1.0);
+		instance->outgoing = -1;
+		instance->outgoing_time = 0.0f;
+		instance->transition = 0;
+		instance->transition_duration = 0.0;
+		instance->base_valid = 0;
+	}
+	else
+		n25dInstanceWriteBlend(instance, 0.0);
+	return 0;
+}
+
+int32_t n25dInstanceQueue(n25dInstance* instance, int32_t motionID)
+{
+	if (!n25dInstanceMotionValid(instance, motionID) ||
+		instance->queue_count >= N25D_INSTANCE_MAX_QUEUE)
+		return -1;
+	int32_t tail = (instance->queue_head + instance->queue_count) % N25D_INSTANCE_MAX_QUEUE;
+	instance->queue[tail] = motionID;
+	instance->queue_count++;
+	if (instance->active < 0 && n25dInstanceStartNext(instance))
+		n25dInstanceSampleActive(instance);
+	return 0;
+}
+
+void n25dInstanceUpdate(n25dInstance* instance, float dt)
+{
+	if (instance == NULL || !n25dInstanceMotionValid(instance, instance->active) ||
+		!instance->playing || !isfinite((double)dt) || dt < 0.0f)
+		return;
+	double remaining = (double)dt;
+	if (instance->transition != 0)
+	{
+		int32_t fade_out = instance->transition == 3;
+		double duration = instance->transition_duration;
+		double left = duration > instance->transition_elapsed
+			? duration - instance->transition_elapsed : 0.0;
+		int32_t ends = remaining >= left;
+		double step = ends ? left : remaining;
+		int32_t completed = 0;
+		double overflow = n25dInstanceAdvanceClock(instance, instance->active,
+			&instance->time, step, &completed);
+		if (n25dInstanceMotionValid(instance, instance->outgoing))
+		{
+			int32_t outgoing_completed = 0;
+			n25dInstanceAdvanceClock(instance, instance->outgoing, &instance->outgoing_time,
+				step, &outgoing_completed);
+		}
+		remaining -= step;
+		if (completed || ends)
+		{
+			if (ends)
+				instance->transition_elapsed = duration;
+			n25dInstanceWriteBlend(instance, 1.0);
+			instance->outgoing = -1;
+			instance->outgoing_time = 0.0f;
+			instance->transition = 0;
+			instance->transition_elapsed = 0.0;
+			instance->transition_duration = 0.0;
+			instance->base_valid = 0;
+			if (fade_out)
+			{
+				double carry = completed ? remaining + overflow : remaining;
+				if (instance->queue_count > 0)
+				{
+					if (n25dInstanceStartNext(instance))
+						n25dInstanceProcessActive(instance, carry);
+				}
+				else
+					n25dInstanceStop(instance);
+			}
+			else if (completed)
+			{
+				double carry = remaining + overflow;
+				n25dInstanceSampleActive(instance);
+				if (instance->queue_count > 0)
+				{
+					if (n25dInstanceStartNext(instance))
+						n25dInstanceProcessActive(instance, carry);
+				}
+				else
+					n25dInstanceStop(instance);
+			}
+			else
+				n25dInstanceProcessActive(instance, remaining);
+		}
+		else
+		{
+			instance->transition_elapsed += step;
+			n25dInstanceWriteBlend(instance,
+				instance->transition_elapsed / instance->transition_duration);
+		}
+		return;
+	}
+	n25dInstanceProcessActive(instance, remaining);
+}
+
 int32_t n25dPartParamNew(n25dPart* pPart)
 {
 	if (pPart->n25dMeshParam == NULL)//allocate memory

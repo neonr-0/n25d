@@ -1,9 +1,20 @@
 ## Roadmap
 - [x] Set model name
-- [ ] Set params name
-- [x] Vertex transforming 
+- [x] Set params name
+- [x] Vertex transforming
 - [x] Rotating parts
 - [x] Open and save file (*.n25d)
+- [x] Single character model
+- [x] Named poses and motions
+- [x] Part alpha and visibility bindings
+- [x] Union-knot PWL morph tracks
 - [ ] File hash check
-- [ ] Texture change
-- [ ] Non-linear parameters
+- [ ] Texture change / parameter-driven texture swap
+- [ ] General multi-parameter nonlinear evaluation
+- [x] Stateful playback wrapper (loop, fade, crossfade, queue)
+- [ ] Parameter, facial-feature and motion groups
+- [ ] Lip-sync driver (via phoneme events)
+- [x] Multiple independent model/playback instances
+- [ ] Physics spring chains
+- [ ] Hit areas and events
+- [ ] Runtime draw-order control
