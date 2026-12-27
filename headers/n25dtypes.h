@@ -86,6 +86,20 @@ struct n25dMatrixTransform
 };
 typedef struct n25dMatrixTransform n25dMatrixTransform;
 //////////////////////////////////////////////////////////////////////////
+// Optional sorted piecewise-linear vertex offsets for one part/parameter.
+// values has keyC entries; x/y have keyC * pointcount entries, key-major.
+// Offsets are relative to the origin mesh; a default key should have zero offsets.
+//////////////////////////////////////////////////////////////////////////
+struct n25dMeshPwlTrack
+{
+	int32_t keyC;
+	int32_t pointcount;
+	float* values;
+	float* x;
+	float* y;
+};
+typedef struct n25dMeshPwlTrack n25dMeshPwlTrack;
+//////////////////////////////////////////////////////////////////////////
 // n25dAffine - 2D affine transform: row-major 2x2 linear part + 2D translation.
 // x' = m00*x + m01*y + m02 ; y' = m10*x + m11*y + m12
 // Composition a*b means: apply b first, then a, so (a*b)*p == a*(b*p).
@@ -131,6 +145,9 @@ struct n25dPart
 	n25dMatrixTransform* n25dMeshParam;
 	int32_t n25dMeshParamC; // Counter parameters
 	int32_t n25dMeshParamCMAX; // Maximum parameters is used (need to dynamic allocate data)
+	//Optional PWL tracks, indexed by parameter id. NULL means no track array.
+	n25dMeshPwlTrack** n25dMeshPwl;
+	int32_t n25dMeshPwlCMAX; // Allocated pointer slots
 };
 typedef struct n25dPart n25dPart;
 //////////////////////////////////////////////////////////////////////////

@@ -44,6 +44,9 @@ n25dModel* n25dModelInit(n25dModel* p_n25dmodel, float width, float height);
 void n25dMeshNew(n25dPart* p_n25dPart, n25dMesh* p_n25Mesh, float x, float y, float width, float height);
 void n25dPartParamTransitionTransform(n25dPart* pPart, int32_t ParamID, float f_param);
 void n25dPartParamRotationTransform(n25dPart* pPart, n25dAffine* mRotation, float f_angle);
+static n25dMeshPwlTrack* n25dPartPwlGet(const n25dPart* pPart, int32_t ParamID);
+static void n25dPwlTrackFree(n25dMeshPwlTrack* track);
+static int32_t n25dPartPwlTransform(n25dPart* pPart, const n25dMeshPwlTrack* track, float value);
 static float n25dClamp01(float value);
 static void n25dPartApplyAlpha(n25dModel* p_n25dModel, int32_t partID);
 
@@ -184,6 +187,8 @@ int32_t n25dPartNew(n25dModel* p_n25dModel, n25dTexture in_texture, float x, flo
 	p_n25dModel->nPart[p_n25dModel->nPartCount].n25dMeshParam = NULL;
 	p_n25dModel->nPart[p_n25dModel->nPartCount].n25dMeshParamC = 0;
 	p_n25dModel->nPart[p_n25dModel->nPartCount].n25dMeshParamCMAX = 0;
+	p_n25dModel->nPart[p_n25dModel->nPartCount].n25dMeshPwl = NULL;
+	p_n25dModel->nPart[p_n25dModel->nPartCount].n25dMeshPwlCMAX = 0;
 	//Init Origin mesh
 	n25dMeshNew(&p_n25dModel->nPart[p_n25dModel->nPartCount], &p_n25dModel->nPart[p_n25dModel->nPartCount].n25dMeshOrigin,
 		p_n25dModel->nPart[p_n25dModel->nPartCount].x, p_n25dModel->nPart[p_n25dModel->nPartCount].y,
@@ -501,6 +506,14 @@ void n25dModelFree(n25dModel* p_n25dModel)
 	for (int32_t i = 0; i < p_n25dModel->nPartCount; i++)
 	{
 		n25dPart* pPart = &p_n25dModel->nPart[i];
+		if (pPart->n25dMeshPwl != NULL)
+		{
+			for (int32_t j = 0; j < pPart->n25dMeshPwlCMAX; j++)
+				n25dPwlTrackFree(pPart->n25dMeshPwl[j]);
+			free(pPart->n25dMeshPwl);
+			pPart->n25dMeshPwl = NULL;
+			pPart->n25dMeshPwlCMAX = 0;
+		}
 		if (pPart->n25dMeshParam != NULL)
 		{
 			for (int32_t j = 0; j < pPart->n25dMeshParamC; j++)
@@ -1290,6 +1303,141 @@ void n25dPartSetParamVertexPos(n25dModel* p_n25dModel, int32_t n25dPartID, int32
 		p_n25dModel->nPart[n25dPartID].n25dMeshParam[ParamID].y_hi[v] = 0.0f;
 	}
 }
+
+static void n25dPwlTrackFree(n25dMeshPwlTrack* track)
+{
+	if (track == NULL)
+		return;
+	free(track->values);
+	free(track->x);
+	free(track->y);
+	free(track);
+}
+
+static n25dMeshPwlTrack* n25dPartPwlGet(const n25dPart* pPart, int32_t ParamID)
+{
+	if (pPart == NULL || ParamID < 0 || pPart->n25dMeshPwl == NULL ||
+		ParamID >= pPart->n25dMeshPwlCMAX)
+		return NULL;
+	return pPart->n25dMeshPwl[ParamID];
+}
+
+static n25dMeshPwlTrack* n25dPwlTrackAlloc(int32_t keyC, int32_t pointcount)
+{
+	int64_t points;
+	n25dMeshPwlTrack* track;
+	if (keyC <= 0 || keyC > N25D_MAX_MORPH_KEYS || pointcount <= 0)
+		return NULL;
+	points = (int64_t)keyC * (int64_t)pointcount;
+	if (points <= 0 || (uint64_t)points > (uint64_t)((size_t)-1) / (uint64_t)sizeof(float))
+		return NULL;
+	track = (n25dMeshPwlTrack*)calloc(1, sizeof(n25dMeshPwlTrack));
+	if (track == NULL)
+		return NULL;
+	track->keyC = keyC;
+	track->pointcount = pointcount;
+	track->values = (float*)malloc((size_t)keyC * sizeof(float));
+	track->x = (float*)malloc((size_t)points * sizeof(float));
+	track->y = (float*)malloc((size_t)points * sizeof(float));
+	if (track->values == NULL || track->x == NULL || track->y == NULL)
+	{
+		n25dPwlTrackFree(track);
+		return NULL;
+	}
+	return track;
+}
+
+static int32_t n25dPartPwlEnsure(n25dPart* pPart, int32_t ParamID)
+{
+	int32_t oldCap, newCap, i;
+	n25dMeshPwlTrack** grown;
+	if (pPart->n25dMeshPwl != NULL && ParamID < pPart->n25dMeshPwlCMAX)
+		return 0;
+	oldCap = (pPart->n25dMeshPwl != NULL) ? pPart->n25dMeshPwlCMAX : 0;
+	newCap = ParamID + 1;
+	if (newCap < MAX_ALLOC_N25D_PARAMS)
+		newCap = MAX_ALLOC_N25D_PARAMS;
+	if (newCap <= oldCap || (size_t)newCap > (size_t)-1 / sizeof(*grown))
+		return -1;
+	grown = (n25dMeshPwlTrack**)realloc(pPart->n25dMeshPwl,
+		(size_t)newCap * sizeof(*grown));
+	if (grown == NULL)
+		return -1;
+	for (i = oldCap; i < newCap; i++)
+		grown[i] = NULL;
+	pPart->n25dMeshPwl = grown;
+	pPart->n25dMeshPwlCMAX = newCap;
+	return 0;
+}
+
+int32_t n25dPartSetParamVertexPosPwl(n25dModel* p_n25dModel, int32_t n25dPartID, int32_t ParamID,
+	const float* values, int32_t keyC, const float* x, const float* y)
+{
+	n25dPart* part;
+	n25dMeshPwlTrack* track;
+	int64_t points, i;
+	if (p_n25dModel == NULL || p_n25dModel->nPart == NULL ||
+		n25dPartID < 0 || n25dPartID >= p_n25dModel->nPartCount ||
+		ParamID < 0 || ParamID >= p_n25dModel->nParamC ||
+		values == NULL || x == NULL || y == NULL ||
+		keyC <= 0 || keyC > N25D_MAX_MORPH_KEYS)
+		return -1;
+	part = &p_n25dModel->nPart[n25dPartID];
+	if (part->pointcount <= 0)
+		return -1;
+	for (i = 0; i < keyC; i++)
+		if (!isfinite((double)values[i]) ||
+			(i > 0 && !(values[i - 1] < values[i])))
+			return -1;
+	points = (int64_t)keyC * (int64_t)part->pointcount;
+	if (points <= 0 || (uint64_t)points > (uint64_t)((size_t)-1) / (uint64_t)sizeof(float))
+		return -1;
+	for (i = 0; i < points; i++)
+		if (!isfinite((double)x[i]) || !isfinite((double)y[i]))
+			return -1;
+	track = n25dPwlTrackAlloc(keyC, part->pointcount);
+	if (track == NULL)
+		return -1;
+	memcpy(track->values, values, (size_t)keyC * sizeof(float));
+	memcpy(track->x, x, (size_t)points * sizeof(float));
+	memcpy(track->y, y, (size_t)points * sizeof(float));
+	if (n25dPartPwlEnsure(part, ParamID) != 0)
+	{
+		n25dPwlTrackFree(track);
+		return -1;
+	}
+	n25dPwlTrackFree(part->n25dMeshPwl[ParamID]);
+	part->n25dMeshPwl[ParamID] = track;
+	return 0;
+}
+
+int32_t n25dPartClearParamVertexPosPwl(n25dModel* p_n25dModel, int32_t n25dPartID, int32_t ParamID)
+{
+	n25dPart* part;
+	if (p_n25dModel == NULL || p_n25dModel->nPart == NULL ||
+		n25dPartID < 0 || n25dPartID >= p_n25dModel->nPartCount ||
+		ParamID < 0 || ParamID >= p_n25dModel->nParamC)
+		return -1;
+	part = &p_n25dModel->nPart[n25dPartID];
+	if (part->n25dMeshPwl != NULL && ParamID < part->n25dMeshPwlCMAX)
+	{
+		n25dPwlTrackFree(part->n25dMeshPwl[ParamID]);
+		part->n25dMeshPwl[ParamID] = NULL;
+	}
+	return 0;
+}
+
+int32_t n25dPartGetParamVertexPosPwlKeyCount(n25dModel* p_n25dModel, int32_t n25dPartID, int32_t ParamID)
+{
+	n25dMeshPwlTrack* track;
+	if (p_n25dModel == NULL || p_n25dModel->nPart == NULL ||
+		n25dPartID < 0 || n25dPartID >= p_n25dModel->nPartCount ||
+		ParamID < 0 || ParamID >= p_n25dModel->nParamC)
+		return -1;
+	track = n25dPartPwlGet(&p_n25dModel->nPart[n25dPartID], ParamID);
+	return (track != NULL) ? track->keyC : -1;
+}
+
 void n25dPartSetParamRotate(n25dModel* p_n25dModel, int32_t n25dPartID, int32_t ParamID, int32_t Key, float angle_rad)
 {
 	//Part is not initialized
@@ -1351,20 +1499,22 @@ void n25dModelTransformation(n25dModel* p_n25dModel, int32_t ParamID, float f_pa
 	//Calculate transformation for each part of this parameter
 	for (int i = 0; i < p_n25dModel->nPartCount; i++)
 	{
-		//Part may not be bound to this param (fewer mesh params than the model)
-		if (p_n25dModel->nPart[i].n25dMeshParam == NULL || p_n25dModel->nPart[i].n25dMeshParamC <= ParamID)
+		n25dPart* part = &p_n25dModel->nPart[i];
+		n25dMeshPwlTrack* pwl = n25dPartPwlGet(part, ParamID);
+		int32_t hasHiLow = part->n25dMeshParam != NULL && part->n25dMeshParamC > ParamID;
+		// PWL replaces position offsets; hi/low slots supply angle and fallback.
+		if (!hasHiLow && pwl == NULL)
 			continue;
-		//Calculate angle for all parts in this parameter
-		float tangle = 0.0f;
-		if (f_param > 0.0f)
-			tangle = p_n25dModel->nPart[i].n25dMeshParam[ParamID].angle_hi;
-		else if (f_param < 0.0f)
-			tangle = p_n25dModel->nPart[i].n25dMeshParam[ParamID].angle_low;
-
-		tangle = tangle * f_param;
-		p_n25dModel->nPart[i].angle += tangle; //Add angle
-
-		n25dPartParamTransitionTransform(&p_n25dModel->nPart[i], ParamID, f_param);
+		if (hasHiLow)
+		{
+			float tangle = 0.0f;
+			if (f_param > 0.0f)
+				tangle = part->n25dMeshParam[ParamID].angle_hi;
+			else if (f_param < 0.0f)
+				tangle = part->n25dMeshParam[ParamID].angle_low;
+			part->angle += tangle * f_param;
+		}
+		n25dPartParamTransitionTransform(part, ParamID, f_param);
 	}
 }
 void n25dModelTransformationEnd(n25dModel* p_n25dModel)
@@ -1404,9 +1554,78 @@ void n25dModelTransformationEnd(n25dModel* p_n25dModel)
 			}
 		}
 }
+static int32_t n25dPartPwlTransform(n25dPart* pPart, const n25dMeshPwlTrack* track, float value)
+{
+	int32_t keyC, pointCount, key, lo, hi, t;
+	const float* values;
+	const float* x;
+	const float* y;
+	float* outX;
+	float* outY;
+	double frac = 0.0;
+	if (pPart == NULL || track == NULL || !isfinite((double)value))
+		return 0;
+	keyC = track->keyC;
+	pointCount = pPart->pointcount;
+	if (keyC <= 0 || keyC > N25D_MAX_MORPH_KEYS || pointCount <= 0 ||
+		track->pointcount != pointCount || track->values == NULL ||
+		track->x == NULL || track->y == NULL ||
+		pPart->n25dMeshTransform.x == NULL || pPart->n25dMeshTransform.y == NULL)
+		return 0;
+	values = track->values;
+	x = track->x;
+	y = track->y;
+	for (t = 0; t < keyC; t++)
+		if (!isfinite((double)values[t]) || (t > 0 && !(values[t - 1] < values[t])))
+			return 0;
+	if (value <= values[0])
+		key = 0;
+	else if (value >= values[keyC - 1])
+		key = keyC - 1;
+	else
+	{
+		lo = 0;
+		hi = keyC - 1;
+		while (hi - lo > 1)
+		{
+			int32_t mid = lo + (hi - lo) / 2;
+			if (values[mid] <= value)
+				lo = mid;
+			else
+				hi = mid;
+		}
+		key = lo;
+		frac = ((double)value - (double)values[lo]) /
+			((double)values[lo + 1] - (double)values[lo]);
+	}
+	outX = pPart->n25dMeshTransform.x;
+	outY = pPart->n25dMeshTransform.y;
+	for (t = 0; t < pointCount; t++)
+	{
+		int32_t next = (frac > 0.0) ? key + 1 : key;
+		int64_t at = (int64_t)key * pointCount + t;
+		int64_t nextAt = (int64_t)next * pointCount + t;
+		double dx = (double)x[at];
+		double dy = (double)y[at];
+		if (next != key)
+		{
+			dx += ((double)x[nextAt] - dx) * frac;
+			dy += ((double)y[nextAt] - dy) * frac;
+		}
+		outX[t] = (float)((double)outX[t] + dx);
+		outY[t] = (float)((double)outY[t] + dy);
+	}
+	return 1;
+}
+
 //Mesh transformation
 void n25dPartParamTransitionTransform(n25dPart* pPart, int32_t ParamID, float f_param)
 {
+	n25dMeshPwlTrack* pwl = n25dPartPwlGet(pPart, ParamID);
+	if (pwl != NULL && n25dPartPwlTransform(pPart, pwl, f_param) != 0)
+		return;
+	if (f_param == 0.0f || pPart->n25dMeshParam == NULL || pPart->n25dMeshParamC <= ParamID)
+		return;
 	if (f_param != 0.0f)
 	{
 		//The hi/low choice depends only on f_param (the caller guarantees f_param != 0),

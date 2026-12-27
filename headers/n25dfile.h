@@ -34,7 +34,7 @@
 
 //Definitions
 #define n25dSignature 0xFE0D2525
-#define n25dVersionFile 2UL //v2: texture ids + named params/poses/motions + optional per-part render state; Begin..EOF marker stream
+#define n25dVersionFile 2UL //v2: texture ids + named params/poses/motions + render state + PWL morph; Begin..EOF marker stream
 #define MAX_BUFFER 15360 //15Kb initial buffer
 #define MAX_MODEL_NAME 8192
 
@@ -45,6 +45,7 @@
 #define N25D_FILE_MAX_MOTIONS        4096
 #define N25D_FILE_MAX_MOTION_CURVES  4096
 #define N25D_FILE_MAX_MOTION_KEYS    65536
+#define N25D_FILE_MAX_MORPH_KEYS     N25D_MAX_MORPH_KEYS
 
 struct n25dFileHeader
 {
@@ -60,10 +61,8 @@ struct n25dFileHeader
 };
 typedef struct n25dFileHeader n25dFileHeader;
 
-//Marker stream layout (v2): Begin is the first token after the header, EOF is
-//the last token of the file. Values are stable within v2: the Groups slot is
-//reserved now so that section can be added later without renumbering (Motions
-//is written in v2). (v1 files use the original numbering: ModelName=0,
+//Marker stream layout (v2): Begin is the first token after the header; EOF is
+//the last token of the file. (v1 files use the original numbering: ModelName=0,
 //ModelParts=1, ModelPart_next=2, ModelParams=3, ModelParam_next=4, EOF=5.)
 enum n25FileT
 {
@@ -86,7 +85,12 @@ enum n25FileT
 	// part_id, base_alpha, visible, alpha_param_id, alpha_scale, alpha_offset.
 	n25FileT_ModelPartState = 12,
 	n25FileT_ModelPartState_next = 13,
-	n25FileT_EOF = 14,
+	// Optional PWL section follows PartState and precedes EOF.
+	// Each block: part_id, param_id, keyC, pointcount, values[keyC], then
+	// key-major x/y offset pairs for every vertex.
+	n25FileT_ModelMorphPwl = 14,
+	n25FileT_ModelMorphPwl_next = 15,
+	n25FileT_EOF = 16,
 };
 
 //////////////////////////////////////////////////////////////////////////

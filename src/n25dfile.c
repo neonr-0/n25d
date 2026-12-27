@@ -48,23 +48,22 @@ static int n25dMeshAllArraysAllocated(n25dMesh* p_n25Mesh)
 		p_n25Mesh->r != NULL && p_n25Mesh->g != NULL && p_n25Mesh->b != NULL &&
 		p_n25Mesh->a != NULL && p_n25Mesh->tu != NULL && p_n25Mesh->tv != NULL;
 }
-int32_t n25dFileHelperGet_int32(void* p_Data, int32_t* out_long, int32_t dataLen);
-int32_t n25dFileHelperGet_f32(void* p_Data, float* out_float, int32_t dataLen);
+int32_t n25dFileHelperGet_int32(const void* p_Data, int32_t* out_long, int32_t dataLen);
+int32_t n25dFileHelperGet_f32(const void* p_Data, float* out_float, int32_t dataLen);
 
+//Scalar fields can follow odd-length names; memcpy avoids alignment assumptions.
 //Helpers
 int32_t n25dFileHelperAdd_int32(void* p_Data, int32_t in_long, int32_t dataLen)
 {
-	int8_t* p_tmp_byte = p_Data;
-	int32_t* p_tmp = (int32_t*)&p_tmp_byte[dataLen];
-	*p_tmp = htofl(in_long);
-	return dataLen += sizeof(int32_t);
+	uint32_t converted = htofl((uint32_t)in_long);
+	memcpy(&((int8_t*)p_Data)[dataLen], &converted, sizeof(converted));
+	return dataLen += sizeof(converted);
 }
 int32_t n25dFileHelperAdd_f32(void* p_Data, float in_float, int32_t dataLen)
 {
-	int8_t* p_tmp_byte = p_Data;
-	float* p_tmp = (float*)&p_tmp_byte[dataLen];
-	*p_tmp = htoff(in_float);
-	return dataLen += sizeof(float);
+	float converted = htoff(in_float);
+	memcpy(&((int8_t*)p_Data)[dataLen], &converted, sizeof(converted));
+	return dataLen += sizeof(converted);
 }
 int32_t n25dFileHelperAdd_blob(void* p_Data, void* in_data, int32_t lenght, int32_t dataLen)
 {
@@ -73,19 +72,19 @@ int32_t n25dFileHelperAdd_blob(void* p_Data, void* in_data, int32_t lenght, int3
 	memcpy(&p_tmp[dataLen], in_data, lenght);
 	return dataLen += lenght;
 }
-int32_t n25dFileHelperGet_int32(void* p_Data, int32_t* out_long, int32_t dataLen)
+int32_t n25dFileHelperGet_int32(const void* p_Data, int32_t* out_long, int32_t dataLen)
 {
-	int8_t* p_tmp_byte = p_Data;
-	int32_t* p_tmp = (int32_t*)&p_tmp_byte[dataLen];
-	*out_long = ftohl(*p_tmp);
-	return dataLen += sizeof(int32_t);
+	uint32_t converted;
+	memcpy(&converted, &((int8_t*)p_Data)[dataLen], sizeof(converted));
+	*out_long = (int32_t)ftohl(converted);
+	return dataLen += sizeof(converted);
 }
-int32_t n25dFileHelperGet_f32(void* p_Data, float* out_float, int32_t dataLen)
+int32_t n25dFileHelperGet_f32(const void* p_Data, float* out_float, int32_t dataLen)
 {
-	int8_t* p_tmp_byte = p_Data;
-	float* p_tmp = (float*)&p_tmp_byte[dataLen];
-	*out_float = ftohf(*p_tmp);
-	return dataLen += sizeof(float);
+	float converted;
+	memcpy(&converted, &((int8_t*)p_Data)[dataLen], sizeof(converted));
+	*out_float = ftohf(converted);
+	return dataLen += sizeof(converted);
 }
 int32_t n25dFileHelperGet_blob(void* p_Data, void* out_data, int32_t lenght, int32_t dataLen)
 {
@@ -115,6 +114,105 @@ static int8_t* n25dSaveBufferGrow(int8_t* dataC, int32_t dataLen, int32_t* dataL
 		dataC = grown;
 	}
 	return dataC;
+}
+
+static n25dMeshPwlTrack* n25dFilePwlAt(const n25dPart* part, int32_t paramID)
+{
+	if (part == NULL || part->n25dMeshPwl == NULL || paramID < 0 ||
+		paramID >= part->n25dMeshPwlCMAX)
+		return NULL;
+	return part->n25dMeshPwl[paramID];
+}
+
+static int n25dPwlTrackValid(const n25dMeshPwlTrack* track, int32_t pointcount)
+{
+	int64_t points, i;
+	if (track == NULL || pointcount <= 0 || track->pointcount != pointcount ||
+		track->keyC <= 0 || track->keyC > N25D_MAX_MORPH_KEYS ||
+		track->values == NULL || track->x == NULL || track->y == NULL)
+		return 0;
+	points = (int64_t)track->keyC * (int64_t)pointcount;
+	if (points <= 0 || (uint64_t)points > (uint64_t)((size_t)-1) / (uint64_t)sizeof(float))
+		return 0;
+	for (i = 0; i < track->keyC; i++)
+		if (!isfinite((double)track->values[i]) ||
+			(i > 0 && !(track->values[i - 1] < track->values[i])))
+			return 0;
+	for (i = 0; i < points; i++)
+		if (!isfinite((double)track->x[i]) || !isfinite((double)track->y[i]))
+			return 0;
+	return 1;
+}
+
+static int32_t n25dSavePwlReserve(int8_t** dataC, int32_t* dataLen,
+	int32_t* dataLenMax, int32_t bytes)
+{
+	if (bytes < 0 || *dataLen > INT32_MAX - bytes)
+	{
+		free(*dataC);
+		*dataC = NULL;
+		*dataLenMax = 0;
+		return -1;
+	}
+	*dataC = n25dSaveBufferGrow(*dataC, *dataLen, dataLenMax);
+	return (*dataC != NULL) ? 0 : -1;
+}
+
+static int32_t n25dSavePwlSection(n25dModel* model, int8_t** dataC,
+	int32_t* dataLen, int32_t* dataLenMax)
+{
+	int32_t i, p, k, t, has = 0;
+	for (i = 0; i < model->nPartCount; i++)
+	{
+		n25dPart* part = &model->nPart[i];
+		for (p = 0; part->n25dMeshPwl != NULL && p < part->n25dMeshPwlCMAX; p++)
+		{
+			n25dMeshPwlTrack* track = n25dFilePwlAt(part, p);
+			if (track == NULL)
+				continue;
+			if (p >= model->nParamC || !n25dPwlTrackValid(track, part->pointcount))
+				return -1;
+			has = 1;
+		}
+	}
+	if (!has)
+		return 0;
+	if (n25dSavePwlReserve(dataC, dataLen, dataLenMax, (int32_t)sizeof(int32_t)) != 0)
+		return -1;
+	*dataLen = n25dFileHelperAdd_int32(*dataC, n25FileT_ModelMorphPwl, *dataLen);
+	for (i = 0; i < model->nPartCount; i++)
+	{
+		n25dPart* part = &model->nPart[i];
+		for (p = 0; part->n25dMeshPwl != NULL && p < part->n25dMeshPwlCMAX; p++)
+		{
+			n25dMeshPwlTrack* track = n25dFilePwlAt(part, p);
+			if (track == NULL)
+				continue;
+			if (n25dSavePwlReserve(dataC, dataLen, dataLenMax, 5 * (int32_t)sizeof(int32_t)) != 0)
+				return -1;
+			*dataLen = n25dFileHelperAdd_int32(*dataC, n25FileT_ModelMorphPwl_next, *dataLen);
+			*dataLen = n25dFileHelperAdd_int32(*dataC, i, *dataLen);
+			*dataLen = n25dFileHelperAdd_int32(*dataC, p, *dataLen);
+			*dataLen = n25dFileHelperAdd_int32(*dataC, track->keyC, *dataLen);
+			*dataLen = n25dFileHelperAdd_int32(*dataC, track->pointcount, *dataLen);
+			for (k = 0; k < track->keyC; k++)
+			{
+				if (n25dSavePwlReserve(dataC, dataLen, dataLenMax, (int32_t)sizeof(float)) != 0)
+					return -1;
+				*dataLen = n25dFileHelperAdd_f32(*dataC, track->values[k], *dataLen);
+			}
+			for (k = 0; k < track->keyC; k++)
+				for (t = 0; t < track->pointcount; t++)
+				{
+					int64_t at = (int64_t)k * track->pointcount + t;
+					if (n25dSavePwlReserve(dataC, dataLen, dataLenMax, 2 * (int32_t)sizeof(float)) != 0)
+						return -1;
+					*dataLen = n25dFileHelperAdd_f32(*dataC, track->x[at], *dataLen);
+					*dataLen = n25dFileHelperAdd_f32(*dataC, track->y[at], *dataLen);
+				}
+		}
+	}
+	return 0;
 }
 
 //File operations
@@ -423,6 +521,8 @@ int8_t* n25dSaveToMemory(n25dModel* p_n25dModel, int32_t* out_dataLen)
 		}
 	}
 
+	if (n25dSavePwlSection(p_n25dModel, &dataC, &dataLen, &dataLenMax) != 0)
+		goto savefail;
 	dataLen = n25dFileHelperAdd_int32(dataC, n25FileT_EOF, dataLen);
 	*out_dataLen = dataLen;
 	return dataC;
@@ -451,6 +551,8 @@ enum n25ParseSection
 	N25PS_GROUPS, // reserved section start (no payload yet)
 	N25PS_MOTIONS,// section start (no payload); motion blocks follow as N25PS_MOTION_NEXT
 	N25PS_MOTION_NEXT,
+	N25PS_MORPH_PWL,
+	N25PS_MORPH_PWL_NEXT,
 	N25PS_EOF,
 };
 static int32_t n25dMarkerToSection(int32_t raw, int8_t isV2)
@@ -472,6 +574,8 @@ static int32_t n25dMarkerToSection(int32_t raw, int8_t isV2)
 		case (int32_t)n25FileT_ModelGroups:    return N25PS_GROUPS;
 		case (int32_t)n25FileT_ModelMotions:   return N25PS_MOTIONS;
 		case (int32_t)n25FileT_ModelMotion_next: return N25PS_MOTION_NEXT;
+		case (int32_t)n25FileT_ModelMorphPwl:      return N25PS_MORPH_PWL;
+		case (int32_t)n25FileT_ModelMorphPwl_next: return N25PS_MORPH_PWL_NEXT;
 		case (int32_t)n25FileT_EOF:            return N25PS_EOF;
 		default:                               return -1; // unknown marker
 		}
@@ -508,6 +612,72 @@ int32_t n25dLoadFromFileA(n25dModel** p_n25dModel, char* PathA)
 	free(dataC);
 	return (*p_n25dModel != NULL) ? 0 : -1;
 }
+
+static int32_t n25dLoadPwlBlock(n25dModel* model, int8_t* dataC,
+	int32_t* dataLen, int32_t dataLenMax)
+{
+	int32_t part_id = 0, param_id = 0, keyC = 0, pointcount = 0;
+	int32_t k, t, rc = -1;
+	n25dPart* part;
+	float* storage = NULL;
+	float* values;
+	float* x;
+	float* y;
+	int64_t points, total, payload;
+	if ((int64_t)*dataLen + 4 * (int64_t)sizeof(int32_t) > (int64_t)dataLenMax)
+		return -1;
+	*dataLen = n25dFileHelperGet_int32(dataC, &part_id, *dataLen);
+	*dataLen = n25dFileHelperGet_int32(dataC, &param_id, *dataLen);
+	*dataLen = n25dFileHelperGet_int32(dataC, &keyC, *dataLen);
+	*dataLen = n25dFileHelperGet_int32(dataC, &pointcount, *dataLen);
+	if (part_id < 0 || part_id >= model->nPartCount)
+		return -1;
+	part = &model->nPart[part_id];
+	if (param_id < 0 || param_id >= model->nParamC ||
+		keyC <= 0 || keyC > (int32_t)N25D_FILE_MAX_MORPH_KEYS ||
+		pointcount <= 0 || pointcount > (int32_t)N25D_FILE_MAX_POINTS ||
+		pointcount != part->pointcount)
+		return -1;
+	if (part->n25dMeshPwl != NULL && param_id < part->n25dMeshPwlCMAX &&
+		part->n25dMeshPwl[param_id] != NULL)
+		return -1;
+	points = (int64_t)keyC * (int64_t)pointcount;
+	total = (int64_t)keyC + 2 * points;
+	payload = total * (int64_t)sizeof(float);
+	if ((int64_t)*dataLen + payload > (int64_t)dataLenMax || total <= 0 ||
+		(uint64_t)total > (uint64_t)((size_t)-1) / (uint64_t)sizeof(float))
+		return -1;
+	storage = (float*)malloc((size_t)total * sizeof(float));
+	if (storage == NULL)
+		return -1;
+	values = storage;
+	x = values + keyC;
+	y = x + points;
+	for (k = 0; k < keyC; k++)
+	{
+		*dataLen = n25dFileHelperGet_f32(dataC, &values[k], *dataLen);
+		if (!isfinite((double)values[k]) ||
+			(k > 0 && !(values[k - 1] < values[k])))
+			goto done;
+	}
+	for (k = 0; k < keyC; k++)
+		for (t = 0; t < pointcount; t++)
+		{
+			int64_t at = (int64_t)k * pointcount + t;
+			*dataLen = n25dFileHelperGet_f32(dataC, &x[at], *dataLen);
+			*dataLen = n25dFileHelperGet_f32(dataC, &y[at], *dataLen);
+			if (!isfinite((double)x[at]) || !isfinite((double)y[at]))
+				goto done;
+		}
+	if (n25dPartSetParamVertexPosPwl(model, part_id, param_id,
+		values, keyC, x, y) != 0)
+		goto done;
+	rc = 0;
+done:
+	free(storage);
+	return rc;
+}
+
 n25dModel* n25dLoadFromMemory(int8_t* dataC, int32_t dataLenMax)
 {
 	int32_t dataLen = 0;
@@ -543,6 +713,8 @@ n25dModel* n25dLoadFromMemory(int8_t* dataC, int32_t dataLenMax)
 	int8_t sawBegin = 0;
 	int8_t sawEOF = 0;
 	int32_t part_state_blocks = 0;
+	int64_t pwl_blocks = 0;
+	int8_t saw_pwl_start = 0;
 
 	while (dataLen + (int32_t)sizeof(int32_t) <= dataLenMax)
 	{
@@ -739,6 +911,21 @@ n25dModel* n25dLoadFromMemory(int8_t* dataC, int32_t dataLenMax)
 				}
 				break;
 			}
+
+			case N25PS_MORPH_PWL: //Optional PWL section start (no payload)
+				if (saw_pwl_start)
+					goto fail;
+				saw_pwl_start = 1;
+				break;
+
+			case N25PS_MORPH_PWL_NEXT: //One part/parameter PWL track
+				if (!saw_pwl_start ||
+					pwl_blocks >= (int64_t)p_n25dModel->nPartCount * p_n25dModel->nParamC)
+					goto fail;
+				if (n25dLoadPwlBlock(p_n25dModel, dataC, &dataLen, dataLenMax) != 0)
+					goto fail;
+				pwl_blocks++;
+				break;
 
 			case N25PS_PART_STATE_NEXT: //Optional per-part render state (v2)
 			{

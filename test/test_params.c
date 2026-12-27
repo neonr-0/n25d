@@ -154,7 +154,7 @@ int main(void)
 		o = putf32(v2, o, 0.0f);      // def
 		o = putf32(v2, o, -1.0f);     // min
 		o = putf32(v2, o, 1.0f);      // max
-		o = put32(v2, o, 14);         // n25FileT_EOF
+		o = put32(v2, o, 16);         // n25FileT_EOF
 		n25dModel* cap = n25dLoadFromMemory(v2, o);
 		CHECK(cap == NULL, "cap: name_len > MAX -> NULL");
 		if (cap) n25dModelFree(cap);
@@ -209,7 +209,7 @@ int main(void)
 		o = putf32(v2neg, o, 0.0f);      // def
 		o = putf32(v2neg, o, -1.0f);     // min
 		o = putf32(v2neg, o, 1.0f);      // max
-		o = put32(v2neg, o, 14);         // n25FileT_EOF
+		o = put32(v2neg, o, 16);         // n25FileT_EOF
 		n25dModel* neg = n25dLoadFromMemory(v2neg, o);
 		CHECK(neg == NULL, "edge: negative name_len -> NULL");
 		if (neg) n25dModelFree(neg);

@@ -143,6 +143,32 @@ int main(void)
 		n25dModelFree(motion);
 	}
 
+	{
+		n25dModel* pwl = n25dModelNew(1.0f, 1.0f);
+		int32_t part = n25dPartNew(pwl, n25dTexture_id(1), 0.0f, 0.0f, 1.0f, 1.0f);
+		int32_t param = n25dModelParamNew(pwl, "NPARAM_PWL_OOM", 14, 0.0f, 0.0f, 1.0f);
+		float values[2] = { 0.0f, 1.0f };
+		float x[12] = { 0.0f }, y[12] = { 0.0f };
+		CHECK(part == 0 && param == 0, "oom: PWL fixture created");
+		realloc_calls = 0;
+		fail_realloc_at = 0;
+		CHECK(n25dPartSetParamVertexPosPwl(pwl, part, param, values, 2, x, y) == -1,
+			"oom: PWL pointer growth failure returned");
+		fail_realloc_at = -1;
+		CHECK(n25dPartGetParamVertexPosPwlKeyCount(pwl, part, param) == -1,
+			"oom: failed PWL growth leaves no track");
+		CHECK(n25dPartSetParamVertexPosPwl(pwl, part, param, values, 2, x, y) == 0,
+			"oom: PWL track retry succeeds");
+		malloc_calls = 0;
+		fail_malloc_at = 0;
+		CHECK(n25dPartSetParamVertexPosPwl(pwl, part, param, values, 2, x, y) == -1,
+			"oom: PWL replacement allocation failure returned");
+		fail_malloc_at = -1;
+		CHECK(n25dPartGetParamVertexPosPwlKeyCount(pwl, part, param) == 2,
+			"oom: failed PWL replacement preserves old track");
+		n25dModelFree(pwl);
+	}
+
 	if (fails == 0)
 	{
 		printf("RESULT: ALL PASS\n");

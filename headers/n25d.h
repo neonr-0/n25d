@@ -49,6 +49,7 @@
 #define MAX_ALLOC_N25D_MOTIONS 8
 #define MAX_ALLOC_N25D_MOTION_CURVES 8
 #define MAX_ALLOC_N25D_MOTION_KEYS 16
+#define N25D_MAX_MORPH_KEYS 65536
 
 //////////////////////////////////////////////////////////////////////////
 // n25dModelNew(float width, float height);
@@ -475,6 +476,30 @@ void    n25dModelSampleMotion(n25dModel* p_n25dModel, int32_t motionID, float ti
 //				y - vertex y position
 //////////////////////////////////////////////////////////////////////////
 void n25dPartSetParamVertexPos(n25dModel* p_n25dModel, int32_t n25dPartID, int32_t ParamID, int32_t Key, int32_t v, float x, float y);
+//////////////////////////////////////////////////////////////////////////
+// n25dPartSetParamVertexPosPwl(n25dModel* p_n25dModel, int32_t n25dPartID, int32_t ParamID,
+//                              const float* values, int32_t keyC, const float* x, const float* y);
+// return 0 on success, -1 on failure
+//	values - strictly increasing finite parameter values, keyC entries
+//	keyC - 1..N25D_MAX_MORPH_KEYS
+//	x/y - key-major vertex offset arrays, keyC * part->pointcount entries each
+//	Offsets are added to the origin mesh, not multiplied by the parameter value.
+//	A PWL track replaces hi/low position offsets for this part/parameter; angle
+//	hi/low remains independent. A default key should carry zero offsets.
+//////////////////////////////////////////////////////////////////////////
+int32_t n25dPartSetParamVertexPosPwl(n25dModel* p_n25dModel, int32_t n25dPartID, int32_t ParamID,
+	const float* values, int32_t keyC, const float* x, const float* y);
+//////////////////////////////////////////////////////////////////////////
+// n25dPartClearParamVertexPosPwl(...)
+// return 0 on success, -1 on a bad model/part/param id
+// Removes the optional PWL track and restores hi/low fallback when present.
+//////////////////////////////////////////////////////////////////////////
+int32_t n25dPartClearParamVertexPosPwl(n25dModel* p_n25dModel, int32_t n25dPartID, int32_t ParamID);
+//////////////////////////////////////////////////////////////////////////
+// n25dPartGetParamVertexPosPwlKeyCount(...)
+// return key count, or -1 when no track/bad id
+//////////////////////////////////////////////////////////////////////////
+int32_t n25dPartGetParamVertexPosPwlKeyCount(n25dModel* p_n25dModel, int32_t n25dPartID, int32_t ParamID);
 //////////////////////////////////////////////////////////////////////////
 // n25dPartSetParamRotate(n25dModel* p_n25dModel, int32_t n25dPartID, int32_t ParamID, int32_t Key, float angle_rad);
 // no return data
