@@ -97,11 +97,11 @@ int main(void)
         g[4] = 2;                    // version 2
         g[20] = 1;                   // first marker: ModelName (v2 value), no Begin
         g[24] = 0;                   // name length 0
-        g[28] = 16;                  // n25FileT_EOF
+        g[28] = 18;                  // n25FileT_EOF
         expect_null("v2-no-begin", n25dLoadFromMemory(g, 32));
     }
     {
-        // v2 stream with reserved section-start markers (Groups, Motions) -> loads (no-op)
+        // v2 stream with reserved Groups and used Motions section starts -> loads (no-op)
         int8_t g[64];
         memset(g, 0, sizeof(g));
         memcpy(g, "\x25\x25\x0d\xfe", 4);
@@ -110,9 +110,9 @@ int main(void)
         g[24] = 1;                   // n25FileT_ModelName
         g[28] = 0;                   // name length 0
         g[32] = 8;                   // n25FileT_ModelGroups (reserved, no payload)
-        g[36] = 10;                  // n25FileT_ModelMotions (reserved, no payload)
-        g[40] = 16;                  // n25FileT_EOF
-        expect_ok("v2-reserved-sections", n25dLoadFromMemory(g, 44), 0);
+        g[36] = 10;                  // n25FileT_ModelMotions (section start, no payload)
+        g[40] = 18;                  // n25FileT_EOF
+        expect_ok("v2-section-starts", n25dLoadFromMemory(g, 44), 0);
     }
     {
         // v2 stream with a reserved _next marker (ModelGroup_next, payload unknown) -> NULL
@@ -127,7 +127,7 @@ int main(void)
         expect_null("v2-reserved-next", n25dLoadFromMemory(g, 36));
     }
     {
-        // current v2 EOF is 16.
+        // Old draft-v2 EOF values are not aliases; 16 is now ModelEvaluator.
         int8_t g[64];
         int32_t old_eof;
         memset(g, 0, sizeof(g));
@@ -139,11 +139,13 @@ int main(void)
         for (old_eof = 12; old_eof <= 14; old_eof += 2)
         {
             g[32] = (int8_t)old_eof;
-            expect_null("v2-draft-eof-rejected", n25dLoadFromMemory(g, 36));
+            expect_null("v2-old-draft-eof-rejected", n25dLoadFromMemory(g, 36));
         }
+        g[32] = 16;                  // old draft EOF / current ModelEvaluator
+        expect_null("v2-old-draft-eof-16-rejected", n25dLoadFromMemory(g, 36));
     }
     {
-        // v2 unknown marker value (17) -> NULL
+        // v2 unknown marker value (99) -> NULL
         int8_t g[64];
         memset(g, 0, sizeof(g));
         memcpy(g, "\x25\x25\x0d\xfe", 4);
@@ -151,8 +153,8 @@ int main(void)
         g[20] = 0;                   // n25FileT_Begin
         g[24] = 1;                   // n25FileT_ModelName
         g[28] = 0;                   // name length 0
-        g[32] = 17;                  // unknown marker
-        g[36] = 16;                  // n25FileT_EOF
+        g[32] = 99;                  // unknown marker
+        g[36] = 18;                  // n25FileT_EOF
         expect_null("v2-unknown-marker", n25dLoadFromMemory(g, 40));
     }
     {
@@ -189,7 +191,7 @@ int main(void)
         g[24] = 0;                   // n25FileT_Begin (second time)
         g[28] = 1;                   // n25FileT_ModelName
         g[32] = 0;                   // name length 0
-        g[36] = 16;                  // n25FileT_EOF
+        g[36] = 18;                  // n25FileT_EOF
         expect_null("v2-double-begin", n25dLoadFromMemory(g, 40));
     }
     {
@@ -201,11 +203,11 @@ int main(void)
         g[20] = 1;                   // n25FileT_ModelName (first marker)
         g[24] = 0;                   // name length 0
         g[28] = 0;                   // n25FileT_Begin (too late)
-        g[32] = 16;                  // n25FileT_EOF
+        g[32] = 18;                  // n25FileT_EOF
         expect_null("v2-begin-after-data", n25dLoadFromMemory(g, 36));
     }
     {
-        // v2 reserved _next marker 11 (ModelMotion_next) -> NULL
+        // v2 truncated ModelMotion_next block (marker 11) -> NULL
         int8_t g[64];
         memset(g, 0, sizeof(g));
         memcpy(g, "\x25\x25\x0d\xfe", 4);
@@ -213,8 +215,8 @@ int main(void)
         g[20] = 0;                   // n25FileT_Begin
         g[24] = 1;                   // n25FileT_ModelName
         g[28] = 0;                   // name length 0
-        g[32] = 11;                  // n25FileT_ModelMotion_next (reserved)
-        expect_null("v2-reserved-motion-next", n25dLoadFromMemory(g, 36));
+        g[32] = 11;                  // n25FileT_ModelMotion_next (payload missing)
+        expect_null("v2-truncated-motion-next", n25dLoadFromMemory(g, 36));
     }
     {
         // v2 data after EOF (double EOF) -> NULL
@@ -225,8 +227,8 @@ int main(void)
         g[20] = 0;                   // n25FileT_Begin
         g[24] = 1;                   // n25FileT_ModelName
         g[28] = 0;                   // name length 0
-        g[32] = 16;                  // n25FileT_EOF
-        g[36] = 16;                  // n25FileT_EOF (trailing data)
+        g[32] = 18;                  // n25FileT_EOF
+        g[36] = 18;                  // n25FileT_EOF (trailing data)
         expect_null("v2-data-after-eof", n25dLoadFromMemory(g, 40));
     }
     printf(fails ? "RESULT: %d FAILURES\n" : "RESULT: ALL PASS\n", fails);

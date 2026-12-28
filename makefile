@@ -40,7 +40,7 @@ test:
 	@fails=0; \
 	for t in $(filter-out test/odr_%,$(wildcard test/*.c)); do \
 		bin=$$(basename $$t .c); \
-		wrap=; case $$t in test/test_save_oom.c) wrap='-Wl,--wrap=malloc -Wl,--wrap=realloc';; esac; \
+		wrap=; case $$t in test/test_save_oom.c|test/test_evaluator.c) wrap='-Wl,--wrap=malloc -Wl,--wrap=realloc';; esac; \
 		if $(CC) $(CFLAGS) $$wrap -o /tmp/$$bin $$t src/n25d.c src/n25dfile.c -lm 2> /tmp/$$bin.err; then \
 			if /tmp/$$bin > /tmp/$$bin.out 2> /tmp/$$bin.run.err; then \
 				echo "PASS $$bin"; \

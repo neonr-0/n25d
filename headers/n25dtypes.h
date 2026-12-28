@@ -100,6 +100,23 @@ struct n25dMeshPwlTrack
 };
 typedef struct n25dMeshPwlTrack n25dMeshPwlTrack;
 //////////////////////////////////////////////////////////////////////////
+// Optional two-parameter evaluator grid for one part. keys[0/1] are sorted
+// parameter values. xy is absolute, pre-rotation model-space geometry in part
+// vertex order, indexed as ((key_a * key_count_b + key_b) * pointcount + vertex).
+// Each vertex stores x,y as adjacent floats. active is runtime-only state.
+//////////////////////////////////////////////////////////////////////////
+struct n25dEvaluatorBand
+{
+	int32_t part_id;
+	int32_t param_id[2];
+	int32_t key_count[2];
+	int32_t pointcount;
+	float* keys[2];
+	float* xy;
+	int32_t active;
+};
+typedef struct n25dEvaluatorBand n25dEvaluatorBand;
+//////////////////////////////////////////////////////////////////////////
 // n25dAffine - 2D affine transform: row-major 2x2 linear part + 2D translation.
 // x' = m00*x + m01*y + m02 ; y' = m10*x + m11*y + m12
 // Composition a*b means: apply b first, then a, so (a*b)*p == a*(b*p).
@@ -235,11 +252,15 @@ struct n25dModel
 	//Motions (named time-keyframed param curves)
 	int32_t nMotionC;
 	int32_t nMotionCMAX;
+	//Optional two-parameter evaluator grids, at most one band per part
+	int32_t nEvaluatorBandC;
+	int32_t nEvaluatorBandCMAX;
 	//Pointers
 	n25dParam* nParam;
 	n25dPart* nPart;
 	n25dPose* nPose;
 	n25dMotion* nMotion;
+	n25dEvaluatorBand* nEvaluatorBand;
 	char* nModelName;
 };
 typedef struct n25dModel n25dModel;

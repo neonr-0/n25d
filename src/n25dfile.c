@@ -42,12 +42,31 @@ int32_t n25dFileHelperAdd_blob(void* p_Data, void* in_data, int32_t lenght, int3
 int32_t n25dFileHelperGet_blob(void* p_Data, void* out_data, int32_t lenght, int32_t dataLen);
 
 //Internal: true if all 9 vertex arrays of a mesh are allocated (realloc OOM can leave a mix)
-static int n25dMeshAllArraysAllocated(n25dMesh* p_n25Mesh)
+static int n25dMeshAllArraysAllocated(const n25dMesh* p_n25Mesh)
 {
 	return p_n25Mesh->x != NULL && p_n25Mesh->y != NULL && p_n25Mesh->z != NULL &&
 		p_n25Mesh->r != NULL && p_n25Mesh->g != NULL && p_n25Mesh->b != NULL &&
 		p_n25Mesh->a != NULL && p_n25Mesh->tu != NULL && p_n25Mesh->tv != NULL;
 }
+
+static int n25dSavePartsValid(const n25dModel* model)
+{
+	int32_t i;
+	if (model == NULL || model->nPartCount < 0 ||
+		(model->nPartCount > 0 && model->nPart == NULL))
+		return 0;
+	for (i = 0; i < model->nPartCount; i++)
+	{
+		const n25dPart* part = &model->nPart[i];
+		//Match loader limits before vertex loops can read invalid origin storage.
+		if (part->pointcount <= 0 || part->pointcount > (int32_t)N25D_FILE_MAX_POINTS ||
+			part->n25dMeshOrigin.pointcount != part->pointcount ||
+			!n25dMeshAllArraysAllocated(&part->n25dMeshOrigin))
+			return 0;
+	}
+	return 1;
+}
+
 int32_t n25dFileHelperGet_int32(const void* p_Data, int32_t* out_long, int32_t dataLen);
 int32_t n25dFileHelperGet_f32(const void* p_Data, float* out_float, int32_t dataLen);
 
@@ -215,6 +234,124 @@ static int32_t n25dSavePwlSection(n25dModel* model, int8_t** dataC,
 	return 0;
 }
 
+static int n25dFileEvaluatorSizeMul(int64_t a, int64_t b, int64_t* out)
+{
+	if (a <= 0 || b <= 0 || a > INT64_MAX / b)
+		return 0;
+	*out = a * b;
+	return 1;
+}
+
+static int n25dFileEvaluatorSizeAdd(int64_t a, int64_t b, int64_t* out)
+{
+	if (a < 0 || b < 0 || a > INT64_MAX - b)
+		return 0;
+	*out = a + b;
+	return 1;
+}
+
+static int n25dFileEvaluatorGridSize(int32_t keyCountA, int32_t keyCountB,
+	int32_t pointCount, int64_t* outGrid, int64_t* outPoints,
+	int64_t* outXYFloats, int64_t* outFloats)
+{
+	int64_t keySum;
+	if (keyCountA <= 0 || keyCountB <= 0 || pointCount <= 0 ||
+		!n25dFileEvaluatorSizeMul(keyCountA, keyCountB, outGrid) ||
+		!n25dFileEvaluatorSizeMul(*outGrid, pointCount, outPoints) ||
+		!n25dFileEvaluatorSizeMul(*outPoints, 2, outXYFloats) ||
+		!n25dFileEvaluatorSizeAdd(keyCountA, keyCountB, &keySum) ||
+		!n25dFileEvaluatorSizeAdd(keySum, *outXYFloats, outFloats))
+		return 0;
+	return 1;
+}
+
+static int n25dFileEvaluatorBandValid(const n25dModel* model, const n25dEvaluatorBand* band)
+{
+	int64_t grid, points, xyFloats, floats;
+	if (model == NULL || band == NULL || model->nPart == NULL || model->nParam == NULL ||
+		band->part_id < 0 || band->part_id >= model->nPartCount ||
+		band->param_id[0] < 0 || band->param_id[0] >= model->nParamC ||
+		band->param_id[1] < 0 || band->param_id[1] >= model->nParamC ||
+		band->param_id[0] == band->param_id[1] ||
+		band->key_count[0] <= 0 || band->key_count[1] <= 0 ||
+		band->key_count[0] > (int32_t)N25D_FILE_MAX_MORPH_KEYS ||
+		band->key_count[1] > (int32_t)N25D_FILE_MAX_MORPH_KEYS ||
+		band->pointcount <= 0 || band->pointcount > (int32_t)N25D_FILE_MAX_POINTS ||
+		band->pointcount != model->nPart[band->part_id].pointcount ||
+		band->keys[0] == NULL || band->keys[1] == NULL || band->xy == NULL)
+		return 0;
+	for (int32_t axis = 0; axis < 2; axis++)
+		for (int32_t k = 0; k < band->key_count[axis]; k++)
+			if (!isfinite((double)band->keys[axis][k]) ||
+				(k > 0 && !(band->keys[axis][k - 1] < band->keys[axis][k])))
+				return 0;
+	if (!n25dFileEvaluatorGridSize(band->key_count[0], band->key_count[1], band->pointcount,
+		&grid, &points, &xyFloats, &floats) ||
+		(uint64_t)floats > (uint64_t)SIZE_MAX / (uint64_t)sizeof(float) ||
+		floats > (int64_t)INT32_MAX / (int64_t)sizeof(float))
+		return 0;
+	for (int64_t i = 0; i < xyFloats; i++)
+		if (!isfinite((double)band->xy[i]))
+			return 0;
+	return 1;
+}
+
+static int32_t n25dSaveEvaluatorSection(n25dModel* model, int8_t** dataC,
+	int32_t* dataLen, int32_t* dataLenMax)
+{
+	int32_t i;
+	if (model->nEvaluatorBandC == 0)
+		return 0;
+	if (model->nEvaluatorBandC < 0 || model->nEvaluatorBand == NULL)
+		return -1;
+	if (n25dSavePwlReserve(dataC, dataLen, dataLenMax, (int32_t)sizeof(int32_t)) != 0)
+		return -1;
+	*dataLen = n25dFileHelperAdd_int32(*dataC, n25FileT_ModelEvaluator, *dataLen);
+	for (i = 0; i < model->nEvaluatorBandC; i++)
+	{
+		const n25dEvaluatorBand* band = &model->nEvaluatorBand[i];
+		int32_t j;
+		int64_t grid, points, xyFloats, floats, payload, bandBytes;
+		if (!n25dFileEvaluatorBandValid(model, band))
+			return -1;
+		for (j = 0; j < i; j++)
+			if (model->nEvaluatorBand[j].part_id == band->part_id)
+				return -1;
+		if (!n25dFileEvaluatorGridSize(band->key_count[0], band->key_count[1], band->pointcount,
+			&grid, &points, &xyFloats, &floats) ||
+			!n25dFileEvaluatorSizeMul(floats, (int64_t)sizeof(float), &payload) ||
+			!n25dFileEvaluatorSizeAdd(7 * (int64_t)sizeof(int32_t), payload, &bandBytes) ||
+			bandBytes > (int64_t)INT32_MAX - (int64_t)*dataLen)
+			return -1;
+		if (n25dSavePwlReserve(dataC, dataLen, dataLenMax, 7 * (int32_t)sizeof(int32_t)) != 0)
+			return -1;
+		*dataLen = n25dFileHelperAdd_int32(*dataC, n25FileT_ModelEvaluator_next, *dataLen);
+		*dataLen = n25dFileHelperAdd_int32(*dataC, band->part_id, *dataLen);
+		*dataLen = n25dFileHelperAdd_int32(*dataC, band->param_id[0], *dataLen);
+		*dataLen = n25dFileHelperAdd_int32(*dataC, band->param_id[1], *dataLen);
+		*dataLen = n25dFileHelperAdd_int32(*dataC, band->key_count[0], *dataLen);
+		*dataLen = n25dFileHelperAdd_int32(*dataC, band->key_count[1], *dataLen);
+		*dataLen = n25dFileHelperAdd_int32(*dataC, band->pointcount, *dataLen);
+		for (j = 0; j < 2; j++)
+			for (int32_t k = 0; k < band->key_count[j]; k++)
+			{
+				if (n25dSavePwlReserve(dataC, dataLen, dataLenMax, (int32_t)sizeof(float)) != 0)
+					return -1;
+				*dataLen = n25dFileHelperAdd_f32(*dataC, band->keys[j][k], *dataLen);
+			}
+		{
+			for (int64_t k = 0; k < xyFloats; k += 2)
+			{
+				if (n25dSavePwlReserve(dataC, dataLen, dataLenMax, 2 * (int32_t)sizeof(float)) != 0)
+					return -1;
+				*dataLen = n25dFileHelperAdd_f32(*dataC, band->xy[k], *dataLen);
+				*dataLen = n25dFileHelperAdd_f32(*dataC, band->xy[k + 1], *dataLen);
+			}
+		}
+	}
+	return 0;
+}
+
 //File operations
 FILE* n25dFileOpenA(char* PathA, char const* modeA)
 {
@@ -327,6 +464,11 @@ int8_t* n25dSaveToMemory(n25dModel* p_n25dModel, int32_t* out_dataLen)
 	int8_t* dataC = NULL;
 	int32_t dataLen = 0;
 	int32_t dataLenMax = 0;
+	if (out_dataLen == NULL)
+		return NULL;
+	*out_dataLen = 0;
+	if (!n25dSavePartsValid(p_n25dModel))
+		return NULL;
 	if (dataC == NULL)//allocate memory
 		dataC = n25dMemoryDynHelper(dataC, sizeof(int8_t), &dataLenMax, MAX_BUFFER);
 	if (dataC == NULL)
@@ -523,6 +665,10 @@ int8_t* n25dSaveToMemory(n25dModel* p_n25dModel, int32_t* out_dataLen)
 
 	if (n25dSavePwlSection(p_n25dModel, &dataC, &dataLen, &dataLenMax) != 0)
 		goto savefail;
+	if (n25dSaveEvaluatorSection(p_n25dModel, &dataC, &dataLen, &dataLenMax) != 0)
+		goto savefail;
+	if (n25dSavePwlReserve(&dataC, &dataLen, &dataLenMax, (int32_t)sizeof(int32_t)) != 0)
+		goto savefail;
 	dataLen = n25dFileHelperAdd_int32(dataC, n25FileT_EOF, dataLen);
 	*out_dataLen = dataLen;
 	return dataC;
@@ -553,6 +699,8 @@ enum n25ParseSection
 	N25PS_MOTION_NEXT,
 	N25PS_MORPH_PWL,
 	N25PS_MORPH_PWL_NEXT,
+	N25PS_EVALUATOR,
+	N25PS_EVALUATOR_NEXT,
 	N25PS_EOF,
 };
 static int32_t n25dMarkerToSection(int32_t raw, int8_t isV2)
@@ -576,6 +724,8 @@ static int32_t n25dMarkerToSection(int32_t raw, int8_t isV2)
 		case (int32_t)n25FileT_ModelMotion_next: return N25PS_MOTION_NEXT;
 		case (int32_t)n25FileT_ModelMorphPwl:      return N25PS_MORPH_PWL;
 		case (int32_t)n25FileT_ModelMorphPwl_next: return N25PS_MORPH_PWL_NEXT;
+		case (int32_t)n25FileT_ModelEvaluator:      return N25PS_EVALUATOR;
+		case (int32_t)n25FileT_ModelEvaluator_next: return N25PS_EVALUATOR_NEXT;
 		case (int32_t)n25FileT_EOF:            return N25PS_EOF;
 		default:                               return -1; // unknown marker
 		}
@@ -678,6 +828,59 @@ done:
 	return rc;
 }
 
+static int32_t n25dLoadEvaluatorBlock(n25dModel* model, int8_t* dataC,
+	int32_t* dataLen, int32_t dataLenMax)
+{
+	int32_t part_id = 0, param_a = 0, param_b = 0;
+	int32_t key_count_a = 0, key_count_b = 0, pointcount = 0;
+	int32_t rc = -1;
+	int64_t grid, points, xyFloats, floats, payload;
+	float* storage = NULL;
+	float* keys_a;
+	float* keys_b;
+	float* xy;
+	if ((int64_t)*dataLen + 6 * (int64_t)sizeof(int32_t) > (int64_t)dataLenMax)
+		return -1;
+	*dataLen = n25dFileHelperGet_int32(dataC, &part_id, *dataLen);
+	*dataLen = n25dFileHelperGet_int32(dataC, &param_a, *dataLen);
+	*dataLen = n25dFileHelperGet_int32(dataC, &param_b, *dataLen);
+	*dataLen = n25dFileHelperGet_int32(dataC, &key_count_a, *dataLen);
+	*dataLen = n25dFileHelperGet_int32(dataC, &key_count_b, *dataLen);
+	*dataLen = n25dFileHelperGet_int32(dataC, &pointcount, *dataLen);
+	if (part_id < 0 || part_id >= model->nPartCount || model->nPart == NULL ||
+		param_a < 0 || param_a >= model->nParamC || param_b < 0 || param_b >= model->nParamC ||
+		param_a == param_b || key_count_a <= 0 || key_count_b <= 0 ||
+		key_count_a > (int32_t)N25D_FILE_MAX_MORPH_KEYS ||
+		key_count_b > (int32_t)N25D_FILE_MAX_MORPH_KEYS ||
+		pointcount <= 0 || pointcount > (int32_t)N25D_FILE_MAX_POINTS ||
+		pointcount != model->nPart[part_id].pointcount)
+		return -1;
+	if (!n25dFileEvaluatorGridSize(key_count_a, key_count_b, pointcount,
+		&grid, &points, &xyFloats, &floats) ||
+		!n25dFileEvaluatorSizeMul(floats, (int64_t)sizeof(float), &payload) ||
+		payload <= 0 || (uint64_t)floats > (uint64_t)SIZE_MAX / (uint64_t)sizeof(float) ||
+		(int64_t)*dataLen > (int64_t)dataLenMax ||
+		payload > (int64_t)dataLenMax - (int64_t)*dataLen)
+		return -1;
+	storage = (float*)malloc((size_t)floats * sizeof(float));
+	if (storage == NULL)
+		return -1;
+	keys_a = storage;
+	keys_b = keys_a + key_count_a;
+	xy = keys_b + key_count_b;
+	for (int32_t k = 0; k < key_count_a; k++)
+		*dataLen = n25dFileHelperGet_f32(dataC, &keys_a[k], *dataLen);
+	for (int32_t k = 0; k < key_count_b; k++)
+		*dataLen = n25dFileHelperGet_f32(dataC, &keys_b[k], *dataLen);
+	for (int64_t k = 0; k < xyFloats; k++)
+		*dataLen = n25dFileHelperGet_f32(dataC, &xy[k], *dataLen);
+	if (n25dModelAddEvaluatorBand(model, part_id, param_a, param_b,
+		keys_a, key_count_a, keys_b, key_count_b, xy, pointcount) == 0)
+		rc = 0;
+	free(storage);
+	return rc;
+}
+
 n25dModel* n25dLoadFromMemory(int8_t* dataC, int32_t dataLenMax)
 {
 	int32_t dataLen = 0;
@@ -715,6 +918,8 @@ n25dModel* n25dLoadFromMemory(int8_t* dataC, int32_t dataLenMax)
 	int32_t part_state_blocks = 0;
 	int64_t pwl_blocks = 0;
 	int8_t saw_pwl_start = 0;
+	int64_t evaluator_blocks = 0;
+	int8_t saw_evaluator_start = 0;
 
 	while (dataLen + (int32_t)sizeof(int32_t) <= dataLenMax)
 	{
@@ -925,6 +1130,20 @@ n25dModel* n25dLoadFromMemory(int8_t* dataC, int32_t dataLenMax)
 				if (n25dLoadPwlBlock(p_n25dModel, dataC, &dataLen, dataLenMax) != 0)
 					goto fail;
 				pwl_blocks++;
+				break;
+
+			case N25PS_EVALUATOR: //Optional two-parameter evaluator section start
+				if (saw_evaluator_start)
+					goto fail;
+				saw_evaluator_start = 1;
+				break;
+
+			case N25PS_EVALUATOR_NEXT: //One part/two-parameter evaluator grid
+				if (!saw_evaluator_start || evaluator_blocks >= p_n25dModel->nPartCount)
+					goto fail;
+				if (n25dLoadEvaluatorBlock(p_n25dModel, dataC, &dataLen, dataLenMax) != 0)
+					goto fail;
+				evaluator_blocks++;
 				break;
 
 			case N25PS_PART_STATE_NEXT: //Optional per-part render state (v2)

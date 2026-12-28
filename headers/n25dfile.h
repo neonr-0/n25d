@@ -34,7 +34,7 @@
 
 //Definitions
 #define n25dSignature 0xFE0D2525
-#define n25dVersionFile 2UL //v2: texture ids + named params/poses/motions + render state + PWL morph; Begin..EOF marker stream
+#define n25dVersionFile 2UL //v2: texture ids + named params/poses/motions + render state + PWL morph + optional evaluator grids; Begin..EOF marker stream
 #define MAX_BUFFER 15360 //15Kb initial buffer
 #define MAX_MODEL_NAME 8192
 
@@ -85,12 +85,19 @@ enum n25FileT
 	// part_id, base_alpha, visible, alpha_param_id, alpha_scale, alpha_offset.
 	n25FileT_ModelPartState = 12,
 	n25FileT_ModelPartState_next = 13,
-	// Optional PWL section follows PartState and precedes EOF.
+	// Optional PWL section follows PartState and precedes evaluator/EOF.
 	// Each block: part_id, param_id, keyC, pointcount, values[keyC], then
 	// key-major x/y offset pairs for every vertex.
 	n25FileT_ModelMorphPwl = 14,
 	n25FileT_ModelMorphPwl_next = 15,
-	n25FileT_EOF = 16,
+	// Additive v2 evaluator extension. These markers follow PWL and precede EOF.
+	// Each next block: part_id, param_a, param_b, key_count_a, key_count_b,
+	// pointcount, keys_a[key_count_a], keys_b[key_count_b], then absolute x/y
+	// pairs indexed by ((key_a * key_count_b + key_b) * pointcount + vertex).
+	// v1 has no evaluator markers and remains readable with its original mapping.
+	n25FileT_ModelEvaluator = 16,
+	n25FileT_ModelEvaluator_next = 17,
+	n25FileT_EOF = 18,
 };
 
 //////////////////////////////////////////////////////////////////////////
@@ -120,7 +127,7 @@ int8_t* n25dFileRead(FILE* in_file, int32_t* out_dataLen);
 int32_t n25dFileWrite(FILE* in_file, int8_t* in_data, int32_t in_dataLen);
 //////////////////////////////////////////////////////////////////////////
 // n25dFileClose(FILE* in_file);
-// return zero on success or EOF value on failed
+// return zero on success or stdio EOF (-1) on failed; unrelated to n25FileT_EOF
 //	parameters:
 //				in_file - Opened file descriptor
 //////////////////////////////////////////////////////////////////////////

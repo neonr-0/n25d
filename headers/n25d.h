@@ -276,8 +276,25 @@ void n25dModelSetParam(n25dModel* p_n25dModel, int32_t ParamID, float value);
 //	parameters:
 //				p_n25dModel - pointer to allocated model
 //	recomputes all transformed meshes from current param values
+//An active grid replaces the x/y position contributions of its two parameters
+//on one part. Angle, rotation, parent, and alpha stages still run. If evaluation
+//fails, use the existing per-parameter hi/low/PWL position path. Loading rejects
+//malformed file payloads. No status return is added to this void API.
 //////////////////////////////////////////////////////////////////////////
 void n25dModelApplyParams(n25dModel* p_n25dModel);
+
+//////////////////////////////////////////////////////////////////////////
+// Optional two-parameter evaluator payload. The model owns a deep copy.
+// keys_a/keys_b are finite, strictly increasing parameter keys. xy contains
+// absolute pre-rotation x/y pairs in part vertex order, indexed by
+// ((key_a * key_count_b + key_b) * pointcount + vertex). Evaluation is
+// bilinear between keys and clamps to the nearest end key outside the axes.
+// return 0 on success, -1 on invalid input, duplicate part, or allocation failure.
+int32_t n25dModelAddEvaluatorBand(n25dModel* p_n25dModel, int32_t partID,
+	int32_t paramA, int32_t paramB, const float* keysA, int32_t keyCountA,
+	const float* keysB, int32_t keyCountB, const float* xy, int32_t pointcount);
+// Free every evaluator band and detach the payload. Safe on a NULL model.
+void n25dModelClearEvaluator(n25dModel* p_n25dModel);
 
 //////////////////////////////////////////////////////////////////////////
 // n25dModelPoseNew(n25dModel* p_n25dModel, char* name, int32_t name_len);

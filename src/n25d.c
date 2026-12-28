@@ -49,6 +49,12 @@ static void n25dPwlTrackFree(n25dMeshPwlTrack* track);
 static int32_t n25dPartPwlTransform(n25dPart* pPart, const n25dMeshPwlTrack* track, float value);
 static float n25dClamp01(float value);
 static void n25dPartApplyAlpha(n25dModel* p_n25dModel, int32_t partID);
+static void n25dEvaluatorBandClear(n25dEvaluatorBand* band);
+static void n25dEvaluatorBandFree(n25dEvaluatorBand* band);
+static int32_t n25dEvaluatorBandValid(const n25dModel* model, const n25dEvaluatorBand* band);
+static int32_t n25dEvaluatorBandDataValid(const n25dEvaluatorBand* band);
+static int32_t n25dEvaluatorApplyBand(n25dModel* model, n25dEvaluatorBand* band);
+static int32_t n25dEvaluatorPositionOwned(const n25dModel* model, int32_t partID, int32_t paramID);
 
 struct n25dInstance
 {
@@ -131,6 +137,10 @@ n25dModel* n25dModelInit(n25dModel* p_n25dmodel, float width, float height)
 	p_n25dmodel->nMotion = (void*)0;
 	p_n25dmodel->nMotionC = (int32_t)0;
 	p_n25dmodel->nMotionCMAX = (int32_t)0;
+	//evaluator grids
+	p_n25dmodel->nEvaluatorBand = (void*)0;
+	p_n25dmodel->nEvaluatorBandC = (int32_t)0;
+	p_n25dmodel->nEvaluatorBandCMAX = (int32_t)0;
 	return p_n25dmodel;
 }
 n25dModel* n25dModelNew(float width, float height)
@@ -525,6 +535,7 @@ void n25dModelFree(n25dModel* p_n25dModel)
 {
 	if (p_n25dModel == NULL)
 		return;
+	n25dModelClearEvaluator(p_n25dModel);
 	for (int32_t i = 0; i < p_n25dModel->nPartCount; i++)
 	{
 		n25dPart* pPart = &p_n25dModel->nPart[i];
@@ -817,6 +828,14 @@ void n25dModelApplyParams(n25dModel* p_n25dModel)
 	if (p_n25dModel == NULL)
 		return;
 	n25dModelTransformationBegin(p_n25dModel);
+	//A valid grid replaces position offsets for its two parameters on one part.
+	//If evaluation fails, that band stays inactive and the existing per-parameter
+	//hi/low/PWL position path is used.
+	//Rotation, parent and alpha stages below still run exactly once.
+	if (p_n25dModel->nEvaluatorBand != NULL)
+		for (int32_t i = 0; i < p_n25dModel->nEvaluatorBandC; i++)
+			p_n25dModel->nEvaluatorBand[i].active =
+				n25dEvaluatorApplyBand(p_n25dModel, &p_n25dModel->nEvaluatorBand[i]);
 	for (int32_t i = 0; i < p_n25dModel->nParamC; i++)
 		n25dModelTransformation(p_n25dModel, i, p_n25dModel->nParam[i].param_cur);
 	n25dModelTransformationEnd(p_n25dModel);
@@ -1150,7 +1169,7 @@ float n25dMotionGetDuration(n25dModel* p_n25dModel, int32_t motionID)
 	return duration;
 }
 
-//Cubic bezier solve as in CSS/WebKit: P0=(0,0), P3=(1,1), control points
+//Cubic Bezier solve with P0=(0,0), P3=(1,1), control points
 //(x1,y1),(x2,y2). Newton iteration on x(u) == t with a bisection fallback.
 //Double intermediates keep finite float controls from overflowing to NaN.
 static double n25dBezierSolveU(double x1, double x2, double t)
@@ -1983,12 +2002,327 @@ void n25dPartSetParamRotate(n25dModel* p_n25dModel, int32_t n25dPartID, int32_t 
 		p_n25dModel->nPart[n25dPartID].n25dMeshParam[ParamID].angle_low = 0.0f;
 	}
 }
+//Two-parameter evaluator payload. Grids are absolute positions before the
+//runtime rotation/parent stages; existing per-parameter position tracks for
+//their two params are suppressed only while the grid is active.
+static void n25dEvaluatorBandClear(n25dEvaluatorBand* band)
+{
+	if (band == NULL)
+		return;
+	free(band->keys[0]);
+	free(band->keys[1]);
+	free(band->xy);
+	band->keys[0] = NULL;
+	band->keys[1] = NULL;
+	band->xy = NULL;
+}
+
+static void n25dEvaluatorBandFree(n25dEvaluatorBand* band)
+{
+	if (band == NULL)
+		return;
+	n25dEvaluatorBandClear(band);
+	free(band);
+}
+
+void n25dModelClearEvaluator(n25dModel* model)
+{
+	if (model == NULL)
+		return;
+	if (model->nEvaluatorBand != NULL)
+	{
+		for (int32_t i = 0; i < model->nEvaluatorBandC; i++)
+			n25dEvaluatorBandClear(&model->nEvaluatorBand[i]);
+		free(model->nEvaluatorBand);
+	}
+	model->nEvaluatorBand = NULL;
+	model->nEvaluatorBandC = 0;
+	model->nEvaluatorBandCMAX = 0;
+}
+
+static int n25dEvaluatorSizeMul(int64_t a, int64_t b, int64_t* out)
+{
+	if (a <= 0 || b <= 0 || a > INT64_MAX / b)
+		return 0;
+	*out = a * b;
+	return 1;
+}
+
+static int n25dEvaluatorSizeAdd(int64_t a, int64_t b, int64_t* out)
+{
+	if (a < 0 || b < 0 || a > INT64_MAX - b)
+		return 0;
+	*out = a + b;
+	return 1;
+}
+
+static int n25dEvaluatorGridSize(int32_t keyCountA, int32_t keyCountB,
+	int32_t pointCount, int64_t* outGrid, int64_t* outPoints,
+	int64_t* outXYFloats, int64_t* outFloats)
+{
+	int64_t keySum;
+	if (keyCountA <= 0 || keyCountB <= 0 || pointCount <= 0 ||
+		!n25dEvaluatorSizeMul(keyCountA, keyCountB, outGrid) ||
+		!n25dEvaluatorSizeMul(*outGrid, pointCount, outPoints) ||
+		!n25dEvaluatorSizeMul(*outPoints, 2, outXYFloats) ||
+		!n25dEvaluatorSizeAdd(keyCountA, keyCountB, &keySum) ||
+		!n25dEvaluatorSizeAdd(keySum, *outXYFloats, outFloats))
+		return 0;
+	return 1;
+}
+
+static int32_t n25dEvaluatorBandValid(const n25dModel* model, const n25dEvaluatorBand* band)
+{
+	int64_t grid, points, xyFloats, floats;
+	if (model == NULL || band == NULL || model->nPart == NULL || model->nParam == NULL ||
+		band->part_id < 0 || band->part_id >= model->nPartCount ||
+		band->param_id[0] < 0 || band->param_id[0] >= model->nParamC ||
+		band->param_id[1] < 0 || band->param_id[1] >= model->nParamC ||
+		band->param_id[0] == band->param_id[1] ||
+		band->key_count[0] <= 0 || band->key_count[1] <= 0 ||
+		band->key_count[0] > N25D_MAX_MORPH_KEYS || band->key_count[1] > N25D_MAX_MORPH_KEYS ||
+		band->pointcount <= 0 || band->pointcount != model->nPart[band->part_id].pointcount ||
+		band->keys[0] == NULL || band->keys[1] == NULL || band->xy == NULL)
+		return 0;
+	for (int32_t axis = 0; axis < 2; axis++)
+		for (int32_t k = 0; k < band->key_count[axis]; k++)
+			if (!isfinite((double)band->keys[axis][k]) ||
+				(k > 0 && !(band->keys[axis][k - 1] < band->keys[axis][k])))
+				return 0;
+	if (!n25dEvaluatorGridSize(band->key_count[0], band->key_count[1], band->pointcount,
+		&grid, &points, &xyFloats, &floats) ||
+		(uint64_t)floats > (uint64_t)SIZE_MAX / (uint64_t)sizeof(float) ||
+		floats > (int64_t)INT32_MAX / (int64_t)sizeof(float))
+		return 0;
+	return 1;
+}
+
+static int32_t n25dEvaluatorBandDataValid(const n25dEvaluatorBand* band)
+{
+	int64_t grid, points, xyFloats, floats;
+	if (band == NULL || band->xy == NULL || band->key_count[0] <= 0 ||
+		band->key_count[1] <= 0 || band->pointcount <= 0)
+		return 0;
+	if (!n25dEvaluatorGridSize(band->key_count[0], band->key_count[1], band->pointcount,
+		&grid, &points, &xyFloats, &floats) ||
+		(uint64_t)xyFloats > (uint64_t)SIZE_MAX / (uint64_t)sizeof(float))
+		return 0;
+	for (int64_t i = 0; i < xyFloats; i++)
+		if (!isfinite((double)band->xy[i]))
+			return 0;
+	return 1;
+}
+
+int32_t n25dModelAddEvaluatorBand(n25dModel* model, int32_t partID,
+	int32_t paramA, int32_t paramB, const float* keysA, int32_t keyCountA,
+	const float* keysB, int32_t keyCountB, const float* xy, int32_t pointcount)
+{
+	n25dEvaluatorBand temp;
+	n25dEvaluatorBand* band = NULL;
+	n25dEvaluatorBand* grown;
+	int64_t grid, points, xyFloats, floats;
+	int32_t oldMax, newCap;
+	if (model == NULL || model->nPart == NULL || model->nParam == NULL ||
+		model->nEvaluatorBandC < 0 || model->nEvaluatorBandCMAX < 0 ||
+		model->nEvaluatorBandC > model->nEvaluatorBandCMAX ||
+		((model->nEvaluatorBandC > 0 || model->nEvaluatorBandCMAX > 0) &&
+			model->nEvaluatorBand == NULL))
+		return -1;
+	memset(&temp, 0, sizeof(temp));
+	temp.part_id = partID;
+	temp.param_id[0] = paramA;
+	temp.param_id[1] = paramB;
+	temp.key_count[0] = keyCountA;
+	temp.key_count[1] = keyCountB;
+	temp.pointcount = pointcount;
+	temp.keys[0] = (float*)keysA;
+	temp.keys[1] = (float*)keysB;
+	temp.xy = (float*)xy;
+	if (!n25dEvaluatorBandValid(model, &temp) || !n25dEvaluatorBandDataValid(&temp))
+		return -1;
+	if (!n25dEvaluatorGridSize(keyCountA, keyCountB, pointcount,
+		&grid, &points, &xyFloats, &floats) ||
+		(uint64_t)xyFloats > (uint64_t)SIZE_MAX / (uint64_t)sizeof(float))
+		return -1;
+	for (int32_t i = 0; i < model->nEvaluatorBandC; i++)
+		if (model->nEvaluatorBand[i].part_id == partID)
+			return -1;
+	band = (n25dEvaluatorBand*)malloc(sizeof(*band));
+	if (band == NULL)
+		return -1;
+	memcpy(band, &temp, sizeof(*band));
+	band->keys[0] = NULL;
+	band->keys[1] = NULL;
+	band->xy = NULL;
+	band->active = 0;
+	band->keys[0] = (float*)malloc((size_t)keyCountA * sizeof(float));
+	band->keys[1] = (float*)malloc((size_t)keyCountB * sizeof(float));
+	band->xy = (float*)malloc((size_t)xyFloats * sizeof(float));
+	if (band->keys[0] == NULL || band->keys[1] == NULL || band->xy == NULL)
+		goto fail;
+	memcpy(band->keys[0], keysA, (size_t)keyCountA * sizeof(float));
+	memcpy(band->keys[1], keysB, (size_t)keyCountB * sizeof(float));
+	memcpy(band->xy, xy, (size_t)xyFloats * sizeof(float));
+	if (model->nEvaluatorBandC == model->nEvaluatorBandCMAX)
+	{
+		oldMax = model->nEvaluatorBandCMAX;
+		if (oldMax > INT32_MAX - MAX_ALLOC_N25D_PARAMS)
+			goto fail;
+		newCap = (oldMax == 0) ? MAX_ALLOC_N25D_PARAMS : oldMax + MAX_ALLOC_N25D_PARAMS;
+		if ((size_t)newCap > (size_t)SIZE_MAX / sizeof(*grown))
+			goto fail;
+		grown = (n25dEvaluatorBand*)realloc(model->nEvaluatorBand,
+			(size_t)newCap * sizeof(*grown));
+		if (grown == NULL)
+			goto fail;
+		model->nEvaluatorBand = grown;
+		model->nEvaluatorBandCMAX = newCap;
+	}
+	model->nEvaluatorBand[model->nEvaluatorBandC++] = *band;
+	free(band); //array storage is now owned by the model copy
+	return 0;
+fail:
+	n25dEvaluatorBandFree(band);
+	return -1;
+}
+
+static int32_t n25dEvaluatorPositionOwned(const n25dModel* model, int32_t partID, int32_t paramID)
+{
+	if (model == NULL || model->nEvaluatorBand == NULL)
+		return 0;
+	for (int32_t i = 0; i < model->nEvaluatorBandC; i++)
+	{
+		const n25dEvaluatorBand* band = &model->nEvaluatorBand[i];
+		if (band->active && band->part_id == partID &&
+			(band->param_id[0] == paramID || band->param_id[1] == paramID))
+			return 1;
+	}
+	return 0;
+}
+
+static int32_t n25dEvaluatorBracket(const float* keys, int32_t count, float value,
+	int32_t* outLo, int32_t* outHi, double* outFraction)
+{
+	int32_t lo, hi;
+	if (keys == NULL || count <= 0 || !isfinite((double)value))
+		return 0;
+	if (value <= keys[0])
+	{
+		*outLo = *outHi = 0;
+		*outFraction = 0.0;
+		return 1;
+	}
+	if (value >= keys[count - 1])
+	{
+		*outLo = *outHi = count - 1;
+		*outFraction = 0.0;
+		return 1;
+	}
+	lo = 0;
+	hi = count - 1;
+	while (hi - lo > 1)
+	{
+		int32_t mid = lo + (hi - lo) / 2;
+		if (keys[mid] <= value)
+			lo = mid;
+		else
+			hi = mid;
+	}
+	if (value == keys[lo])
+	{
+		*outLo = *outHi = lo;
+		*outFraction = 0.0;
+	}
+	else
+	{
+		*outLo = lo;
+		*outHi = lo + 1;
+		*outFraction = ((double)value - (double)keys[lo]) /
+			((double)keys[lo + 1] - (double)keys[lo]);
+	}
+	return isfinite(*outFraction) && *outFraction >= 0.0 && *outFraction <= 1.0;
+}
+
+static int32_t n25dEvaluatorSample(const n25dEvaluatorBand* band,
+	int32_t loA, int32_t hiA, int32_t loB, int32_t hiB,
+	double fractionA, double fractionB, int32_t vertex, float* outX, float* outY)
+{
+	int64_t points = band->pointcount;
+	int64_t rowB = band->key_count[1];
+	int64_t i00 = ((int64_t)loA * rowB + loB) * points + vertex;
+	int64_t i01 = ((int64_t)loA * rowB + hiB) * points + vertex;
+	int64_t i10 = ((int64_t)hiA * rowB + loB) * points + vertex;
+	int64_t i11 = ((int64_t)hiA * rowB + hiB) * points + vertex;
+	double w00 = (1.0 - fractionA) * (1.0 - fractionB);
+	double w01 = (1.0 - fractionA) * fractionB;
+	double w10 = fractionA * (1.0 - fractionB);
+	double w11 = fractionA * fractionB;
+	double x = w00 * band->xy[2 * i00] + w01 * band->xy[2 * i01] +
+		w10 * band->xy[2 * i10] + w11 * band->xy[2 * i11];
+	double y = w00 * band->xy[2 * i00 + 1] + w01 * band->xy[2 * i01 + 1] +
+		w10 * band->xy[2 * i10 + 1] + w11 * band->xy[2 * i11 + 1];
+	if (!isfinite(x) || !isfinite(y))
+		return 0;
+	*outX = (float)x;
+	*outY = (float)y;
+	return isfinite((double)*outX) && isfinite((double)*outY);
+}
+
+static int32_t n25dEvaluatorApplyBand(n25dModel* model, n25dEvaluatorBand* band)
+{
+	n25dPart* part;
+	int32_t lo[2], hi[2];
+	double fraction[2];
+	if (!n25dEvaluatorBandValid(model, band) || !n25dEvaluatorBandDataValid(band))
+		return 0;
+	for (int32_t axis = 0; axis < 2; axis++)
+	{
+		const n25dParam* param = &model->nParam[band->param_id[axis]];
+		float value = param->param_cur;
+		if (value >= param->param_max)
+			value = param->param_max;
+		if (value <= param->param_min)
+			value = param->param_min;
+		if (!n25dEvaluatorBracket(band->keys[axis], band->key_count[axis], value,
+			&lo[axis], &hi[axis], &fraction[axis]))
+			return 0;
+	}
+	part = &model->nPart[band->part_id];
+	if (part->n25dMeshTransform.x == NULL || part->n25dMeshTransform.y == NULL ||
+		part->n25dMeshTransform.pointcount != band->pointcount)
+		return 0;
+	//Validate every selected sample before writing, so failure leaves the
+	//existing parameter-track path with untouched geometry rather than a partial grid result.
+	for (int32_t v = 0; v < band->pointcount; v++)
+	{
+		float x, y;
+		if (!n25dEvaluatorSample(band, lo[0], hi[0], lo[1], hi[1],
+			fraction[0], fraction[1], v, &x, &y))
+			return 0;
+	}
+	for (int32_t v = 0; v < band->pointcount; v++)
+	{
+		float x, y;
+		if (!n25dEvaluatorSample(band, lo[0], hi[0], lo[1], hi[1],
+			fraction[0], fraction[1], v, &x, &y))
+			return 0;
+		part->n25dMeshTransform.x[v] = x;
+		part->n25dMeshTransform.y[v] = y;
+	}
+	return 1;
+}
+
 //Transformation by params
 void n25dModelTransformationBegin(n25dModel* p_n25dModel)
 {
 	//Model is not initialized
 	assert(p_n25dModel != NULL);
 
+	//Manual Begin/Transformation/End use the existing parameter-track path until
+	//ApplyParams explicitly evaluates an attached grid.
+	if (p_n25dModel->nEvaluatorBand != NULL)
+		for (int32_t i = 0; i < p_n25dModel->nEvaluatorBandC; i++)
+			p_n25dModel->nEvaluatorBand[i].active = 0;
 	for (int i = 0; i < p_n25dModel->nPartCount; i++)
 	{
 		//reset all matrix
@@ -2035,7 +2369,8 @@ void n25dModelTransformation(n25dModel* p_n25dModel, int32_t ParamID, float f_pa
 				tangle = part->n25dMeshParam[ParamID].angle_low;
 			part->angle += tangle * f_param;
 		}
-		n25dPartParamTransitionTransform(part, ParamID, f_param);
+		if (!n25dEvaluatorPositionOwned(p_n25dModel, i, ParamID))
+			n25dPartParamTransitionTransform(part, ParamID, f_param);
 	}
 }
 void n25dModelTransformationEnd(n25dModel* p_n25dModel)

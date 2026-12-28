@@ -81,7 +81,7 @@ static int32_t write_v2_one_part(int8_t* buf, int with_state, int visible, int p
 		o = putf32(buf, o, 0.25f);
 		o = putf32(buf, o, 0.1f);
 	}
-	o = put32(buf, o, 16); // EOF
+	o = put32(buf, o, 18); // EOF
 	return o;
 }
 
@@ -243,7 +243,7 @@ int main(void)
 		n25dModelFree(m);
 	}
 
-	// Canonical order: Motions, PartState, optional PWL, EOF.
+	// Canonical order: Motions, PartState, optional PWL, optional Evaluator, EOF=18.
 	{
 		n25dModel* m = n25dModelNew(10, 10);
 		n25dPartNew(m, n25dTexture_id(1), 0, 0, 10, 10);
@@ -261,7 +261,7 @@ int main(void)
 			int32_t motions = motion_next - 4;
 			CHECK(get32(buf, motions) == 10 && get32(buf, motion_next) == 11 &&
 				get32(buf, state_marker) == 12 && get32(buf, state_marker + 4) == 13 &&
-				get32(buf, len - 4) == 16, "state-order: Motions -> PartState -> optional PWL -> EOF");
+				get32(buf, len - 4) == 18, "state-order: Motions -> PartState -> optional PWL -> optional Evaluator -> EOF=18");
 			n25dModel* loaded = n25dLoadFromMemory(buf, len);
 			CHECK(loaded && loaded->nMotionC == 1 && loaded->nPart[0].alpha_base == 0.5f,
 				"state-order: canonical stream loads");
