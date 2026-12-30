@@ -34,7 +34,7 @@
 
 //Definitions
 #define n25dSignature 0xFE0D2525
-#define n25dVersionFile 2UL //v2: texture ids + named params/poses/motions + render state + PWL morph + optional evaluator grids; Begin..EOF marker stream
+#define n25dVersionFile 2UL //v2: texture ids + named params/poses/motions + render state + PWL morph + evaluator grids + native physics; Begin..EOF marker stream
 #define MAX_BUFFER 15360 //15Kb initial buffer
 #define MAX_MODEL_NAME 8192
 
@@ -97,7 +97,14 @@ enum n25FileT
 	// v1 has no evaluator markers and remains readable with its original mapping.
 	n25FileT_ModelEvaluator = 16,
 	n25FileT_ModelEvaluator_next = 17,
-	n25FileT_EOF = 18,
+	//Optional self-contained native physics extension. ModelPhysics is a section
+	//start; ModelPhysics_next carries payload_len + native binary definition bytes.
+	//The payload has an N25DPHY1 envelope, binary schema version, exact body length,
+	//and little-endian scalar fields for the complete definition. Runtime spring
+	//positions/velocities are not serialized. Embedded NUL bytes are data, not text.
+	n25FileT_ModelPhysics = 18,
+	n25FileT_ModelPhysics_next = 19,
+	n25FileT_EOF = 20,
 };
 
 //////////////////////////////////////////////////////////////////////////

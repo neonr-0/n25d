@@ -15,6 +15,7 @@
 - [ ] Parameter, facial-feature and motion groups
 - [ ] Lip-sync driver (via phoneme events)
 - [x] Multiple independent model/playback instances
-- [ ] Physics spring chains
+- [x] Embedded physics definitions and viewer spring evaluation
+- [ ] Automatic physics integration in the native instance wrapper
 - [ ] Hit areas and events
 - [ ] Runtime draw-order control

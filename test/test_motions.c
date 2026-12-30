@@ -344,7 +344,7 @@ int main(void)
 		int8_t buf[512];
 		memset(buf, 0, sizeof(buf));
 		int32_t o = write_motion_prefix(buf, 1); //1 param, 0 motions
-		o = put32(buf, o, 18);         // n25FileT_EOF (no motion blocks)
+		o = put32(buf, o, 20);         // n25FileT_EOF (no motion blocks)
 		n25dModel* l = n25dLoadFromMemory(buf, o);
 		CHECK(l && l->nMotionC == 0, "zeromotion: 0-motion file loads");
 		CHECK(l && l->nParamC == 1, "zeromotion: param still loads");
@@ -375,7 +375,7 @@ int main(void)
 		o = putf32(buf, o, 0.0f);       // bz[1]
 		o = putf32(buf, o, 0.0f);       // bz[2]
 		o = putf32(buf, o, 0.0f);       // bz[3]
-		o = put32(buf, o, 18);          // n25FileT_EOF
+		o = put32(buf, o, 20);          // n25FileT_EOF
 		n25dModel* l = n25dLoadFromMemory(buf, o);
 		CHECK(l && l->nMotionC == 1, "handcraft: motion loaded");
 		CHECK(l && l->nMotion[0].name_len == 12 && memcmp(l->nMotion[0].name, "NMOTION_TALK", 12) == 0, "handcraft: name preserved");
@@ -396,7 +396,7 @@ int main(void)
 		o = put32(buf, o, 8);           // name_len 8
 		memcpy(buf + o, "NPMOTION", 8); o += 8;
 		o = put32(buf, o, (int32_t)N25D_FILE_MAX_MOTION_CURVES + 1); // curve_count 4097
-		o = put32(buf, o, 18);          // EOF (no curve data)
+		o = put32(buf, o, 20);          // EOF (no curve data)
 		n25dModel* l = n25dLoadFromMemory(buf, o);
 		CHECK(l == NULL, "corrupt: curve_count too large -> NULL");
 		if (l) n25dModelFree(l);
@@ -412,7 +412,7 @@ int main(void)
 		o = put32(buf, o, 1);           // curve_count 1
 		o = put32(buf, o, 5);           // curve param_id 5 (only param 0 exists)
 		o = put32(buf, o, 0);           // key_count 0
-		o = put32(buf, o, 18);          // EOF
+		o = put32(buf, o, 20);          // EOF
 		n25dModel* l = n25dLoadFromMemory(buf, o);
 		CHECK(l == NULL, "corrupt: curve param_id out of range -> NULL");
 		if (l) n25dModelFree(l);
@@ -466,7 +466,7 @@ int main(void)
 			o = putf32(buf, o, 0.0f);     // bz[1]
 			o = putf32(buf, o, 0.0f);     // bz[2]  (bz[3] intentionally omitted)
 		}
-		o = put32(buf, o, 18);          // n25FileT_EOF
+		o = put32(buf, o, 20);          // n25FileT_EOF
 		n25dModel* l2 = n25dLoadFromMemory(buf, o);
 		CHECK(l2 == NULL, "corrupt: key payload 4 bytes short per key -> NULL");
 		if (l2) n25dModelFree(l2);
@@ -480,7 +480,7 @@ int main(void)
 		o = put32(buf, o, 129);         // name_len 129 (> 128)
 		memset(buf + o, 'X', 129); o += 129;
 		o = put32(buf, o, 0);           // curve_count 0
-		o = put32(buf, o, 18);          // EOF
+		o = put32(buf, o, 20);          // EOF
 		n25dModel* l = n25dLoadFromMemory(buf, o);
 		CHECK(l == NULL, "corrupt: motion name_len 129 -> NULL");
 		if (l) n25dModelFree(l);
@@ -506,7 +506,7 @@ int main(void)
 		o = put32(buf, o, 0);           // key1 ease
 		o = putf32(buf, o, 0.0f); o = putf32(buf, o, 0.0f);
 		o = putf32(buf, o, 0.0f); o = putf32(buf, o, 0.0f);
-		o = put32(buf, o, 18);          // EOF
+		o = put32(buf, o, 20);          // EOF
 		n25dModel* l = n25dLoadFromMemory(buf, o);
 		CHECK(l == NULL, "corrupt: non-decreasing-violating keys -> NULL");
 		if (l) n25dModelFree(l);
@@ -527,7 +527,7 @@ int main(void)
 		o = put32(buf, o, 2);           // key0 ease = unknown tag
 		o = putf32(buf, o, 0.0f); o = putf32(buf, o, 0.0f);
 		o = putf32(buf, o, 0.0f); o = putf32(buf, o, 0.0f);
-		o = put32(buf, o, 18);          // EOF
+		o = put32(buf, o, 20);          // EOF
 		n25dModel* l = n25dLoadFromMemory(buf, o);
 		CHECK(l == NULL, "corrupt: unknown ease tag -> NULL");
 		if (l) n25dModelFree(l);
@@ -543,7 +543,7 @@ int main(void)
 			o = put32(buf, o, 0);       // name_len 0
 			o = put32(buf, o, 0);       // curve_count 0
 		}
-		o = put32(buf, o, 18);          // EOF
+		o = put32(buf, o, 20);          // EOF
 		n25dModel* l = n25dLoadFromMemory(buf, o);
 		CHECK(l == NULL, "streambound: 4097 motion markers -> NULL");
 		if (l) n25dModelFree(l);
@@ -568,7 +568,7 @@ int main(void)
 			o = putf32(buf, o, 0.0f); o = putf32(buf, o, 0.0f);
 			o = putf32(buf, o, 0.0f); o = putf32(buf, o, 0.0f);
 		}
-		o = put32(buf, o, 18);          // EOF
+		o = put32(buf, o, 20);          // EOF
 		n25dModel* l = n25dLoadFromMemory(buf, o);
 		CHECK(l && l->nMotionC == 1 && l->nMotion[0].curves[0].keyC == (int32_t)N25D_FILE_MAX_MOTION_KEYS,
 			"boundary: 65536 keys loads");
@@ -667,7 +667,7 @@ int main(void)
 		o = putf32(buf, o, 0.0f);       // bz[1]
 		o = putf32(buf, o, 0.0f);       // bz[2]
 		o = putf32(buf, o, 0.0f);       // bz[3]
-		o = put32(buf, o, 18);          // EOF
+		o = put32(buf, o, 20);          // EOF
 		n25dModel* l = n25dLoadFromMemory(buf, o);
 		CHECK(l == NULL, "robust: NaN key time rejected at load");
 		if (l) n25dModelFree(l);

@@ -131,7 +131,7 @@ static int32_t craft_evaluator_v2(int8_t* buf, int32_t cap, int32_t* xyOffset)
 				o = craftFloat(buf, o, x);
 				o = craftFloat(buf, o, y);
 			}
-	o = craft32(buf, o, 18); //EOF
+	o = craft32(buf, o, 20); //EOF
 	return o;
 }
 
@@ -309,8 +309,8 @@ int main(void)
 
 	saved = n25dSaveToMemory(model, &savedLen);
 	CHECK(saved != NULL && savedLen > 0, "evaluator: payload model saves");
-	CHECK(saved != NULL && savedLen >= 4 && get32(saved + savedLen - 4) == 18,
-		"evaluator: saved stream ends with EOF=18");
+	CHECK(saved != NULL && savedLen >= 4 && get32(saved + savedLen - 4) == 20,
+		"evaluator: saved stream ends with EOF=20");
 	if (saved != NULL)
 		loaded = n25dLoadFromMemory(saved, savedLen);
 	CHECK(loaded != NULL && loaded->nEvaluatorBandC == 1,
@@ -343,8 +343,8 @@ int main(void)
 	{
 		int8_t* corrupt = (int8_t*)malloc((size_t)savedLen);
 		CHECK(block >= 4 && get32(saved + block - 4) == 16 &&
-			get32(saved + savedLen - 4) == 18,
-			"evaluator: saved evaluator 16/17 payload precedes EOF=18");
+			get32(saved + savedLen - 4) == 20,
+			"evaluator: saved evaluator 16/17 payload precedes EOF=20");
 		CHECK(corrupt != NULL, "evaluator: corruption buffer allocated");
 		CHECK(n25dLoadFromMemory(saved, block + 32) == NULL,
 			"evaluator: truncated grid payload rejected");
@@ -395,8 +395,8 @@ int main(void)
 			CHECK(layoutOk, "evaluator: hand-crafted grid evaluates bilinearly");
 		}
 		n25dModelFree(hand);
-		CHECK(craftLen >= 4 && get32(craft + craftLen - 4) == 18,
-			"evaluator: hand-crafted stream ends with EOF=18");
+		CHECK(craftLen >= 4 && get32(craft + craftLen - 4) == 20,
+			"evaluator: hand-crafted stream ends with EOF=20");
 		CHECK(xyOffset >= 0 && n25dLoadFromMemory(craft, xyOffset + 8) == NULL,
 			"evaluator: hand-crafted truncated grid payload rejected");
 		if (craftLen >= 4 && craftLen + 4 <= (int32_t)sizeof(corrupt))
@@ -406,9 +406,9 @@ int main(void)
 			CHECK(n25dLoadFromMemory(corrupt, craftLen) == NULL,
 				"evaluator: old draft EOF=16 is not an alias");
 			memcpy(corrupt, craft, (size_t)craftLen);
-			put32(corrupt + craftLen, 18); //trailing EOF after the real terminator
+			put32(corrupt + craftLen, 20); //trailing EOF after the real terminator
 			CHECK(n25dLoadFromMemory(corrupt, craftLen + 4) == NULL,
-				"evaluator: trailing data after EOF=18 rejected");
+				"evaluator: trailing data after EOF=20 rejected");
 		}
 		if (craftLen > 0 && xyOffset >= 0)
 		{

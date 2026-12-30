@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include "n25d.h"
 #include "n25dfile.h"
 
@@ -154,7 +155,7 @@ int main(void)
 		o = putf32(v2, o, 0.0f);      // def
 		o = putf32(v2, o, -1.0f);     // min
 		o = putf32(v2, o, 1.0f);      // max
-		o = put32(v2, o, 18);         // n25FileT_EOF
+		o = put32(v2, o, 20);         // n25FileT_EOF
 		n25dModel* cap = n25dLoadFromMemory(v2, o);
 		CHECK(cap == NULL, "cap: name_len > MAX -> NULL");
 		if (cap) n25dModelFree(cap);
@@ -209,10 +210,54 @@ int main(void)
 		o = putf32(v2neg, o, 0.0f);      // def
 		o = putf32(v2neg, o, -1.0f);     // min
 		o = putf32(v2neg, o, 1.0f);      // max
-		o = put32(v2neg, o, 18);         // n25FileT_EOF
+		o = put32(v2neg, o, 20);         // n25FileT_EOF
 		n25dModel* neg = n25dLoadFromMemory(v2neg, o);
 		CHECK(neg == NULL, "edge: negative name_len -> NULL");
 		if (neg) n25dModelFree(neg);
+	}
+	//Non-finite values in unnamed/unreferenced entries must not turn zero
+	//coefficients into NaN geometry, including a direct SetParam NaN write.
+	{
+		n25dModel* m = n25dModelNew(10.0f, 10.0f);
+		int32_t finiteParam = -1, unnamedParam = -1, unusedParam = -1;
+		int32_t count = 0, i, finiteGeometry = 1;
+		float vertices[6 * 9];
+		CHECK(m != NULL, "nonfinite: model created");
+		if (m != NULL)
+		{
+			CHECK(n25dPartNew(m, n25dTexture_id(1), 0.0f, 0.0f, 10.0f, 10.0f) == 0,
+				"nonfinite: part created before parameters");
+			finiteParam = n25dModelParamNew(m, "NPARAM_FINITE", (int32_t)strlen("NPARAM_FINITE"),
+				0.0f, -1.0f, 1.0f);
+			unnamedParam = n25dModelParamNew(m, NULL, 0, (float)NAN, 1.0f, -1.0f);
+			unusedParam = n25dModelParamNew(m, "NPARAM_UNUSED", (int32_t)strlen("NPARAM_UNUSED"),
+				(float)NAN, 1.0f, -1.0f);
+			CHECK(finiteParam == 0 && unnamedParam == 1 && unusedParam == 2,
+				"nonfinite: finite, unnamed and unreferenced parameters created");
+			n25dPartSetParamVertexPos(m, 0, finiteParam, 1, 0, 1.0f, 0.0f);
+			n25dPartSetParamVertexPos(m, 0, unnamedParam, 1, 0, 2.0f, 3.0f);
+			n25dPartSetParamRotate(m, 0, unnamedParam, 1, 0.5f);
+			n25dPartSetParamVertexPos(m, 0, unusedParam, -1, 1, 4.0f, 5.0f);
+			n25dPartSetParamRotate(m, 0, unusedParam, -1, -0.25f);
+			n25dModelSetParam(m, finiteParam, 0.5f);
+			n25dModelApplyParams(m);
+			count = n25dGetTransformedVertexData(m, 0, vertices, (int32_t)(6 * 9));
+			for (i = 0; i < count; i++)
+				if (!isfinite((double)vertices[i]))
+					finiteGeometry = 0;
+			CHECK(count == 6 * 9 && finiteGeometry,
+				"nonfinite: NaN defaults leave every transformed vertex finite");
+			n25dModelSetParam(m, finiteParam, (float)NAN);
+			n25dModelApplyParams(m);
+			finiteGeometry = 1;
+			count = n25dGetTransformedVertexData(m, 0, vertices, (int32_t)(6 * 9));
+			for (i = 0; i < count; i++)
+				if (!isfinite((double)vertices[i]))
+					finiteGeometry = 0;
+			CHECK(count == 6 * 9 && finiteGeometry,
+				"nonfinite: direct SetParam NaN leaves geometry finite");
+		}
+		n25dModelFree(m);
 	}
 	printf(fails ? "RESULT: %d FAILURES\n" : "RESULT: ALL PASS\n", fails);
 	return fails ? 1 : 0;

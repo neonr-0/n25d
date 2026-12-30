@@ -3,8 +3,9 @@ INCLUDE=-I./headers
 CFLAGS= $(INCLUDE)
 AR=ar
 LDFLAGS=
-SOURCES = n25d.c n25dfile.c
+SOURCES = n25d.c n25dfile.c n25dphysics.c
 TARGET=builds/n25d.a
+LIB_SOURCES = src/n25d.c src/n25dfile.c src/n25dphysics.c
 
 OBJECTS = $(addprefix src/,$(SOURCES:.c=.o))
 
@@ -17,6 +18,11 @@ $(TARGET): $(OBJECTS)
 #library
 libn25d: $(OBJECTS)
 	$(AR) crv $@ $^
+
+# Header prerequisites keep stale objects from mixing n25dModel layouts.
+src/n25d.o: headers/n25d.h headers/n25dtypes.h headers/byte_order.h
+src/n25dfile.o: headers/n25d.h headers/n25dfile.h headers/n25dtypes.h headers/byte_order.h
+src/n25dphysics.o: headers/n25d.h headers/n25dtypes.h
 
 src/%.o: src/%.c
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -41,7 +47,7 @@ test:
 	for t in $(filter-out test/odr_%,$(wildcard test/*.c)); do \
 		bin=$$(basename $$t .c); \
 		wrap=; case $$t in test/test_save_oom.c|test/test_evaluator.c) wrap='-Wl,--wrap=malloc -Wl,--wrap=realloc';; esac; \
-		if $(CC) $(CFLAGS) $$wrap -o /tmp/$$bin $$t src/n25d.c src/n25dfile.c -lm 2> /tmp/$$bin.err; then \
+		if $(CC) $(CFLAGS) $$wrap -o /tmp/$$bin $$t $(LIB_SOURCES) -lm 2> /tmp/$$bin.err; then \
 			if /tmp/$$bin > /tmp/$$bin.out 2> /tmp/$$bin.run.err; then \
 				echo "PASS $$bin"; \
 			else \
@@ -57,7 +63,7 @@ test:
 test-odr:
 	$(CC) $(CFLAGS) -c test/odr_a.c -o /tmp/odr_a.o
 	$(CC) $(CFLAGS) -c test/odr_b.c -o /tmp/odr_b.o
-	$(CC) $(CFLAGS) -o /tmp/odr_link /tmp/odr_a.o /tmp/odr_b.o test/odr_main.c src/n25d.c src/n25dfile.c -lm
+	$(CC) $(CFLAGS) -o /tmp/odr_link /tmp/odr_a.o /tmp/odr_b.o test/odr_main.c $(LIB_SOURCES) -lm
 	/tmp/odr_link
 
 test-all: test test-odr

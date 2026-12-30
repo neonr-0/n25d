@@ -118,21 +118,40 @@ static int n25dPartStateIsDefault(const n25dPart* part)
 	return part->alpha_base == 1.0f && part->visible &&
 		part->alpha_param_id == -1 && part->alpha_scale == 0.0f && part->alpha_offset == 0.0f;
 }
-//Serialization buffer grow helper (check + realloc + OOM report)
-static int8_t* n25dSaveBufferGrow(int8_t* dataC, int32_t dataLen, int32_t* dataLenMax)
+
+static int n25dFilePhysicsValid(const n25dModel* model)
 {
-	if (dataLen > *dataLenMax - (MAX_BUFFER / 2))//Allocate more memory if need
+	if (model == NULL)
+		return 0;
+	if (!model->nPhysicsPresent)
+		return 1;
+	return n25dPhysicsValidate(&model->nPhysics) != 0;
+}
+
+//Serialization buffer grow helper (check + realloc + OOM report)
+//Fixed-field callers pass zero and retain the half-buffer margin. Exact
+//reservations only grow when their requested bytes exceed the capacity.
+static int32_t n25dSaveBufferGrow(int8_t** dataC, int32_t dataLen,
+	int32_t* dataLenMax, int32_t bytes)
+{
+	int64_t required;
+	int64_t margin;
+	if (dataC == NULL || *dataC == NULL || dataLenMax == NULL ||
+		dataLen < 0 || bytes < 0 || *dataLenMax < 0)
+		return -1;
+	required = (int64_t)dataLen + (int64_t)bytes;
+	if (required > (int64_t)INT32_MAX)
+		return -1;
+	margin = bytes == 0 ? (int64_t)(MAX_BUFFER / 2) : 0;
+	while (required > (int64_t)*dataLenMax - margin)
 	{
-		int8_t* grown = (int8_t*)n25dMemoryDynHelper(dataC, sizeof(int8_t), dataLenMax, MAX_BUFFER);
+		int8_t* grown = (int8_t*)n25dMemoryDynHelper(*dataC, sizeof(int8_t),
+			dataLenMax, MAX_BUFFER);
 		if (grown == NULL)
-		{
-			free(dataC); //Caller receives NULL; savefail frees NULL.
-			*dataLenMax = 0;
-			return NULL;
-		}
-		dataC = grown;
+			return -1;
+		*dataC = grown;
 	}
-	return dataC;
+	return 0;
 }
 
 static n25dMeshPwlTrack* n25dFilePwlAt(const n25dPart* part, int32_t paramID)
@@ -166,15 +185,11 @@ static int n25dPwlTrackValid(const n25dMeshPwlTrack* track, int32_t pointcount)
 static int32_t n25dSavePwlReserve(int8_t** dataC, int32_t* dataLen,
 	int32_t* dataLenMax, int32_t bytes)
 {
-	if (bytes < 0 || *dataLen > INT32_MAX - bytes)
-	{
-		free(*dataC);
-		*dataC = NULL;
-		*dataLenMax = 0;
+	if (dataC == NULL || dataLen == NULL || dataLenMax == NULL ||
+		bytes < 0 || *dataLen < 0 ||
+		(int64_t)*dataLen + (int64_t)bytes > (int64_t)INT32_MAX)
 		return -1;
-	}
-	*dataC = n25dSaveBufferGrow(*dataC, *dataLen, dataLenMax);
-	return (*dataC != NULL) ? 0 : -1;
+	return n25dSaveBufferGrow(dataC, *dataLen, dataLenMax, bytes);
 }
 
 static int32_t n25dSavePwlSection(n25dModel* model, int8_t** dataC,
@@ -294,6 +309,43 @@ static int n25dFileEvaluatorBandValid(const n25dModel* model, const n25dEvaluato
 		if (!isfinite((double)band->xy[i]))
 			return 0;
 	return 1;
+}
+
+static int32_t n25dSavePhysicsSection(n25dModel* model, int8_t** dataC,
+	int32_t* dataLen, int32_t* dataLenMax)
+{
+	int32_t offset = 0;
+	void* payload = NULL;
+	int32_t payloadLen = 0;
+	if (!model->nPhysicsPresent)
+		return 0;
+	if (!n25dFilePhysicsValid(model) ||
+		n25dPhysicsSerialize(&model->nPhysics, &payload, &payloadLen) != 0)
+		return -1;
+	if (n25dSavePwlReserve(dataC, dataLen, dataLenMax, 3 * (int32_t)sizeof(int32_t)) != 0)
+	{
+		free(payload);
+		return -1;
+	}
+	*dataLen = n25dFileHelperAdd_int32(*dataC, n25FileT_ModelPhysics, *dataLen);
+	*dataLen = n25dFileHelperAdd_int32(*dataC, n25FileT_ModelPhysics_next, *dataLen);
+	*dataLen = n25dFileHelperAdd_int32(*dataC, payloadLen, *dataLen);
+	//Grow in bounded chunks; a native definition may exceed MAX_BUFFER.
+	while (offset < payloadLen)
+	{
+		int32_t chunk = payloadLen - offset;
+		if (chunk > MAX_BUFFER / 4)
+			chunk = MAX_BUFFER / 4;
+		if (n25dSavePwlReserve(dataC, dataLen, dataLenMax, chunk) != 0)
+		{
+			free(payload);
+			return -1;
+		}
+		*dataLen = n25dFileHelperAdd_blob(*dataC, (int8_t*)payload + offset, chunk, *dataLen);
+		offset += chunk;
+	}
+	free(payload);
+	return 0;
 }
 
 static int32_t n25dSaveEvaluatorSection(n25dModel* model, int8_t** dataC,
@@ -467,7 +519,7 @@ int8_t* n25dSaveToMemory(n25dModel* p_n25dModel, int32_t* out_dataLen)
 	if (out_dataLen == NULL)
 		return NULL;
 	*out_dataLen = 0;
-	if (!n25dSavePartsValid(p_n25dModel))
+	if (!n25dSavePartsValid(p_n25dModel) || !n25dFilePhysicsValid(p_n25dModel))
 		return NULL;
 	if (dataC == NULL)//allocate memory
 		dataC = n25dMemoryDynHelper(dataC, sizeof(int8_t), &dataLenMax, MAX_BUFFER);
@@ -500,8 +552,7 @@ int8_t* n25dSaveToMemory(n25dModel* p_n25dModel, int32_t* out_dataLen)
 	dataLen = n25dFileHelperAdd_int32(dataC, n25FileT_ModelParams, dataLen);
 	for (int i = 0; i < p_n25dModel->nParamC; i++)
 	{
-		dataC = n25dSaveBufferGrow(dataC, dataLen, &dataLenMax);
-		if (dataC == NULL) goto savefail;
+		if (n25dSaveBufferGrow(&dataC, dataLen, &dataLenMax, 0) != 0) goto savefail;
 		dataLen = n25dFileHelperAdd_int32(dataC, n25FileT_ModelParam_next, dataLen);
 		//v2: name_len + name + def/min/max
 		int32_t name_len = p_n25dModel->nParam[i].name_len;
@@ -518,8 +569,7 @@ int8_t* n25dSaveToMemory(n25dModel* p_n25dModel, int32_t* out_dataLen)
 	{
 		//Next block (Part)
 		dataLen = n25dFileHelperAdd_int32(dataC, n25FileT_ModelPart_next, dataLen);
-		dataC = n25dSaveBufferGrow(dataC, dataLen, &dataLenMax);
-		if (dataC == NULL) goto savefail;
+		if (n25dSaveBufferGrow(&dataC, dataLen, &dataLenMax, 0) != 0) goto savefail;
 
 		dataLen = n25dFileHelperAdd_int32(dataC, p_n25dModel->nPart[i].pointcount, dataLen); //Vertex count
 		//texture?
@@ -543,8 +593,7 @@ int8_t* n25dSaveToMemory(n25dModel* p_n25dModel, int32_t* out_dataLen)
 		dataLen = n25dFileHelperAdd_f32(dataC, p_n25dModel->nPart[i].n25dMeshOrigin.v_end, dataLen);
 		for (int i2 = 0; i2 < p_n25dModel->nPart[i].pointcount; i2++)
 		{
-			dataC = n25dSaveBufferGrow(dataC, dataLen, &dataLenMax);
-			if (dataC == NULL) goto savefail;
+			if (n25dSaveBufferGrow(&dataC, dataLen, &dataLenMax, 0) != 0) goto savefail;
 			dataLen = n25dFileHelperAdd_f32(dataC, p_n25dModel->nPart[i].n25dMeshOrigin.x[i2], dataLen);
 			dataLen = n25dFileHelperAdd_f32(dataC, p_n25dModel->nPart[i].n25dMeshOrigin.y[i2], dataLen);
 			dataLen = n25dFileHelperAdd_f32(dataC, p_n25dModel->nPart[i].n25dMeshOrigin.z[i2], dataLen);
@@ -561,8 +610,7 @@ int8_t* n25dSaveToMemory(n25dModel* p_n25dModel, int32_t* out_dataLen)
 		{
 			for (int i3 = 0; i3 < p_n25dModel->nPart[i].n25dMeshOrigin.pointcount; i3++)
 			{
-				dataC = n25dSaveBufferGrow(dataC, dataLen, &dataLenMax);
-				if (dataC == NULL) goto savefail;
+				if (n25dSaveBufferGrow(&dataC, dataLen, &dataLenMax, 0) != 0) goto savefail;
 				dataLen = n25dFileHelperAdd_f32(dataC, p_n25dModel->nPart[i].n25dMeshParam[i2].x_hi[i3], dataLen);
 				dataLen = n25dFileHelperAdd_f32(dataC, p_n25dModel->nPart[i].n25dMeshParam[i2].x_low[i3], dataLen);
 				dataLen = n25dFileHelperAdd_f32(dataC, p_n25dModel->nPart[i].n25dMeshParam[i2].y_hi[i3], dataLen);
@@ -572,8 +620,7 @@ int8_t* n25dSaveToMemory(n25dModel* p_n25dModel, int32_t* out_dataLen)
 			dataLen = n25dFileHelperAdd_f32(dataC, p_n25dModel->nPart[i].n25dMeshParam[i2].angle_low, dataLen);
 		}
 		//Part texture id (file version 2)
-		dataC = n25dSaveBufferGrow(dataC, dataLen, &dataLenMax);
-		if (dataC == NULL) goto savefail;
+		if (n25dSaveBufferGrow(&dataC, dataLen, &dataLenMax, 0) != 0) goto savefail;
 		dataLen = n25dFileHelperAdd_int32(dataC, (int32_t)p_n25dModel->nPart[i].TextureID.id, dataLen);
 	}
 
@@ -581,8 +628,7 @@ int8_t* n25dSaveToMemory(n25dModel* p_n25dModel, int32_t* out_dataLen)
 	dataLen = n25dFileHelperAdd_int32(dataC, n25FileT_ModelPoses, dataLen);
 	for (int i = 0; i < p_n25dModel->nPoseC; i++)
 	{
-		dataC = n25dSaveBufferGrow(dataC, dataLen, &dataLenMax);
-		if (dataC == NULL) goto savefail;
+		if (n25dSaveBufferGrow(&dataC, dataLen, &dataLenMax, 0) != 0) goto savefail;
 		dataLen = n25dFileHelperAdd_int32(dataC, n25FileT_ModelPose_next, dataLen);
 		int32_t name_len = p_n25dModel->nPose[i].name_len;
 		dataLen = n25dFileHelperAdd_int32(dataC, name_len, dataLen);
@@ -591,8 +637,7 @@ int8_t* n25dSaveToMemory(n25dModel* p_n25dModel, int32_t* out_dataLen)
 		dataLen = n25dFileHelperAdd_int32(dataC, p_n25dModel->nPose[i].entryC, dataLen);
 		for (int i2 = 0; i2 < p_n25dModel->nPose[i].entryC; i2++)
 		{
-			dataC = n25dSaveBufferGrow(dataC, dataLen, &dataLenMax);
-			if (dataC == NULL) goto savefail;
+			if (n25dSaveBufferGrow(&dataC, dataLen, &dataLenMax, 0) != 0) goto savefail;
 			dataLen = n25dFileHelperAdd_int32(dataC, p_n25dModel->nPose[i].entries[i2].param_id, dataLen);
 			dataLen = n25dFileHelperAdd_f32(dataC, p_n25dModel->nPose[i].entries[i2].value, dataLen);
 		}
@@ -602,8 +647,7 @@ int8_t* n25dSaveToMemory(n25dModel* p_n25dModel, int32_t* out_dataLen)
 	dataLen = n25dFileHelperAdd_int32(dataC, n25FileT_ModelMotions, dataLen);
 	for (int i = 0; i < p_n25dModel->nMotionC; i++)
 	{
-		dataC = n25dSaveBufferGrow(dataC, dataLen, &dataLenMax);
-		if (dataC == NULL) goto savefail;
+		if (n25dSaveBufferGrow(&dataC, dataLen, &dataLenMax, 0) != 0) goto savefail;
 		dataLen = n25dFileHelperAdd_int32(dataC, n25FileT_ModelMotion_next, dataLen);
 		int32_t name_len = p_n25dModel->nMotion[i].name_len;
 		dataLen = n25dFileHelperAdd_int32(dataC, name_len, dataLen);
@@ -613,14 +657,12 @@ int8_t* n25dSaveToMemory(n25dModel* p_n25dModel, int32_t* out_dataLen)
 		for (int i2 = 0; i2 < p_n25dModel->nMotion[i].curveC; i2++)
 		{
 			n25dMotionCurve* c = &p_n25dModel->nMotion[i].curves[i2];
-			dataC = n25dSaveBufferGrow(dataC, dataLen, &dataLenMax);
-			if (dataC == NULL) goto savefail;
+			if (n25dSaveBufferGrow(&dataC, dataLen, &dataLenMax, 0) != 0) goto savefail;
 			dataLen = n25dFileHelperAdd_int32(dataC, c->param_id, dataLen);
 			dataLen = n25dFileHelperAdd_int32(dataC, c->keyC, dataLen);
 			for (int i3 = 0; i3 < c->keyC; i3++)
 			{
-				dataC = n25dSaveBufferGrow(dataC, dataLen, &dataLenMax);
-				if (dataC == NULL) goto savefail;
+				if (n25dSaveBufferGrow(&dataC, dataLen, &dataLenMax, 0) != 0) goto savefail;
 				//Fixed 28-byte key block: time + value + ease + 4 bz floats (always stored, 0 for linear)
 				dataLen = n25dFileHelperAdd_f32(dataC, c->keys[i3].time, dataLen);
 				dataLen = n25dFileHelperAdd_f32(dataC, c->keys[i3].value, dataLen);
@@ -643,16 +685,14 @@ int8_t* n25dSaveToMemory(n25dModel* p_n25dModel, int32_t* out_dataLen)
 	}
 	if (has_part_state)
 	{
-		dataC = n25dSaveBufferGrow(dataC, dataLen, &dataLenMax);
-		if (dataC == NULL) goto savefail;
+		if (n25dSaveBufferGrow(&dataC, dataLen, &dataLenMax, 0) != 0) goto savefail;
 		dataLen = n25dFileHelperAdd_int32(dataC, n25FileT_ModelPartState, dataLen);
 		for (int i = 0; i < p_n25dModel->nPartCount; i++)
 		{
 			n25dPart* part = &p_n25dModel->nPart[i];
 			if (n25dPartStateIsDefault(part))
 				continue;
-			dataC = n25dSaveBufferGrow(dataC, dataLen, &dataLenMax);
-			if (dataC == NULL) goto savefail;
+			if (n25dSaveBufferGrow(&dataC, dataLen, &dataLenMax, 0) != 0) goto savefail;
 			dataLen = n25dFileHelperAdd_int32(dataC, n25FileT_ModelPartState_next, dataLen);
 			dataLen = n25dFileHelperAdd_int32(dataC, i, dataLen);
 			dataLen = n25dFileHelperAdd_f32(dataC, part->alpha_base, dataLen);
@@ -666,6 +706,8 @@ int8_t* n25dSaveToMemory(n25dModel* p_n25dModel, int32_t* out_dataLen)
 	if (n25dSavePwlSection(p_n25dModel, &dataC, &dataLen, &dataLenMax) != 0)
 		goto savefail;
 	if (n25dSaveEvaluatorSection(p_n25dModel, &dataC, &dataLen, &dataLenMax) != 0)
+		goto savefail;
+	if (n25dSavePhysicsSection(p_n25dModel, &dataC, &dataLen, &dataLenMax) != 0)
 		goto savefail;
 	if (n25dSavePwlReserve(&dataC, &dataLen, &dataLenMax, (int32_t)sizeof(int32_t)) != 0)
 		goto savefail;
@@ -701,6 +743,8 @@ enum n25ParseSection
 	N25PS_MORPH_PWL_NEXT,
 	N25PS_EVALUATOR,
 	N25PS_EVALUATOR_NEXT,
+	N25PS_PHYSICS,
+	N25PS_PHYSICS_NEXT,
 	N25PS_EOF,
 };
 static int32_t n25dMarkerToSection(int32_t raw, int8_t isV2)
@@ -726,6 +770,8 @@ static int32_t n25dMarkerToSection(int32_t raw, int8_t isV2)
 		case (int32_t)n25FileT_ModelMorphPwl_next: return N25PS_MORPH_PWL_NEXT;
 		case (int32_t)n25FileT_ModelEvaluator:      return N25PS_EVALUATOR;
 		case (int32_t)n25FileT_ModelEvaluator_next: return N25PS_EVALUATOR_NEXT;
+		case (int32_t)n25FileT_ModelPhysics:      return N25PS_PHYSICS;
+		case (int32_t)n25FileT_ModelPhysics_next: return N25PS_PHYSICS_NEXT;
 		case (int32_t)n25FileT_EOF:            return N25PS_EOF;
 		default:                               return -1; // unknown marker
 		}
@@ -920,8 +966,10 @@ n25dModel* n25dLoadFromMemory(int8_t* dataC, int32_t dataLenMax)
 	int8_t saw_pwl_start = 0;
 	int64_t evaluator_blocks = 0;
 	int8_t saw_evaluator_start = 0;
+	int8_t saw_physics_start = 0;
+	int8_t saw_physics_payload = 0;
 
-	while (dataLen + (int32_t)sizeof(int32_t) <= dataLenMax)
+	while ((int64_t)dataLen + (int64_t)sizeof(int32_t) <= (int64_t)dataLenMax)
 	{
 		int32_t raw_marker = 0;
 		dataLen = n25dFileHelperGet_int32(dataC, &raw_marker, dataLen);
@@ -947,11 +995,11 @@ n25dModel* n25dLoadFromMemory(int8_t* dataC, int32_t dataLenMax)
 			case N25PS_NAME: //ModelName block
 			{
 				//Check string length
-				if (dataLen + (int32_t)sizeof(int32_t) > dataLenMax)
+				if ((int64_t)dataLen + (int64_t)sizeof(int32_t) > (int64_t)dataLenMax)
 					goto fail;
 				dataLen = n25dFileHelperGet_int32(dataC, &p_n25dModel->nModelNameLen, dataLen);
 				if (p_n25dModel->nModelNameLen < 0 || p_n25dModel->nModelNameLen > (int32_t)MAX_MODEL_NAME ||
-					dataLen + p_n25dModel->nModelNameLen > dataLenMax)
+					(int64_t)dataLen + p_n25dModel->nModelNameLen > (int64_t)dataLenMax)
 					goto fail;
 				if (p_n25dModel->nModelNameLen != 0)
 				{
@@ -1011,7 +1059,7 @@ n25dModel* n25dLoadFromMemory(int8_t* dataC, int32_t dataLenMax)
 			}
 			case N25PS_PART_NEXT: //ModelParts block
 			{
-				if (dataLen + (int32_t)sizeof(int32_t) > dataLenMax)
+				if ((int64_t)dataLen + (int64_t)sizeof(int32_t) > (int64_t)dataLenMax)
 					goto fail;
 				int32_t tmp_id = n25dPartNew(p_n25dModel, n25dTexture_id((uint32_t)0), 0.0f, 0.0f, 0.0f, 0.0f); // fill with default values
 				if (tmp_id < 0)
@@ -1082,7 +1130,7 @@ n25dModel* n25dLoadFromMemory(int8_t* dataC, int32_t dataLenMax)
 				}
 				//Params for mesh
 				int32_t MeshParamCount = 0;
-				if (dataLen + (int32_t)sizeof(int32_t) > dataLenMax)
+				if ((int64_t)dataLen + (int64_t)sizeof(int32_t) > (int64_t)dataLenMax)
 					goto fail;
 				dataLen = n25dFileHelperGet_int32(dataC, &MeshParamCount, dataLen);
 				if (MeshParamCount < 0 || MeshParamCount > (int32_t)N25D_FILE_MAX_PART_PARAMS)
@@ -1108,7 +1156,7 @@ n25dModel* n25dLoadFromMemory(int8_t* dataC, int32_t dataLenMax)
 				//Part texture id (file version 2)
 				if (Header.n25dFileVersion >= 2)
 				{
-					if (dataLen + (int32_t)sizeof(int32_t) > dataLenMax)
+					if ((int64_t)dataLen + (int64_t)sizeof(int32_t) > (int64_t)dataLenMax)
 						goto fail;
 					int32_t tex = 0;
 					dataLen = n25dFileHelperGet_int32(dataC, &tex, dataLen);
@@ -1145,6 +1193,31 @@ n25dModel* n25dLoadFromMemory(int8_t* dataC, int32_t dataLenMax)
 					goto fail;
 				evaluator_blocks++;
 				break;
+
+			case N25PS_PHYSICS: //Optional self-contained definition section
+				if (saw_physics_start)
+					goto fail;
+				saw_physics_start = 1;
+				break;
+
+			case N25PS_PHYSICS_NEXT: //One length-prefixed native definition payload
+			{
+				int32_t physicsLen = 0;
+				if (!saw_physics_start || saw_physics_payload || p_n25dModel->nPhysicsPresent ||
+					(int64_t)dataLen + (int64_t)sizeof(int32_t) > (int64_t)dataLenMax)
+					goto fail;
+				dataLen = n25dFileHelperGet_int32(dataC, &physicsLen, dataLen);
+				if (physicsLen <= 0 || physicsLen > N25D_MAX_PHYSICS_BYTES ||
+					(int64_t)dataLen + (int64_t)physicsLen > (int64_t)dataLenMax)
+					goto fail;
+				//The native decoder checks the envelope, every count, every scalar,
+				//string bounds, exact payload consumption, and semantic invariants.
+				if (n25dModelSetPhysicsBinary(p_n25dModel, dataC + dataLen, physicsLen) != 0)
+					goto fail;
+				dataLen += physicsLen;
+				saw_physics_payload = 1;
+				break;
+			}
 
 			case N25PS_PART_STATE_NEXT: //Optional per-part render state (v2)
 			{
@@ -1315,7 +1388,8 @@ n25dModel* n25dLoadFromMemory(int8_t* dataC, int32_t dataLenMax)
 
 	//A well-formed stream starts with the Begin marker (v2), ends with the EOF
 	//marker, and has nothing after it: reject truncated/desynced streams and trailing data
-	if (!sawEOF || (isV2 && !sawBegin) || dataLen != dataLenMax)
+	if (!sawEOF || (isV2 && !sawBegin) || dataLen != dataLenMax ||
+		(saw_physics_start && !saw_physics_payload))
 		goto fail;
 
 	//Cross-check parsed counts against header (catches stream desync)

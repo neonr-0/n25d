@@ -37,6 +37,7 @@
   <ItemGroup>
     <ClCompile Include="..\..\src\n25d.c" />
     <ClCompile Include="..\..\src\n25dfile.c" />
+    <ClCompile Include="..\..\src\n25dphysics.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\..\headers\byte_order.h" />

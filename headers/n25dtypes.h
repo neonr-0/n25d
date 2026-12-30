@@ -225,8 +225,111 @@ struct n25dMotion {
 };
 typedef struct n25dMotion n25dMotion;
 //////////////////////////////////////////////////////////////////////////
+// Native physics definition. These are definition values only: spring
+// positions, velocities, and other evaluation state remain caller-owned.
+// Arrays and fixed-size strings are owned by the containing definition.
+//////////////////////////////////////////////////////////////////////////
+#define N25D_PHYSICS_MAX_SETTINGS 64
+#define N25D_PHYSICS_MAX_INPUTS 4096
+#define N25D_PHYSICS_MAX_OUTPUTS 4096
+#define N25D_PHYSICS_MAX_VERTICES 4096
+#define N25D_PHYSICS_MAX_PARAMS 4096
+#define N25D_PHYSICS_SOURCE_VERSION 3
+#define N25D_PHYSICS_MAX_FPS 1000.0
+#define N25D_PHYSICS_REFERENCE_FPS 30.0
+//129/256 bytes including NUL: IDs are at most 128 bytes, names 255 bytes.
+#define N25D_PHYSICS_ID_LEN 129
+#define N25D_PHYSICS_NAME_LEN 256
+
+enum n25dPhysicsType {
+	N25D_PHYSICS_X = 0,
+	N25D_PHYSICS_Y = 1,
+	N25D_PHYSICS_ANGLE = 2,
+};
+
+typedef struct n25dPhysicsVec
+{
+	double x;
+	double y;
+} n25dPhysicsVec;
+
+typedef struct n25dPhysicsRange
+{
+	double minimum;
+	double defaultValue;
+	double maximum;
+} n25dPhysicsRange;
+
+typedef struct n25dPhysicsDictionaryEntry
+{
+	char id[N25D_PHYSICS_ID_LEN];
+	char name[N25D_PHYSICS_NAME_LEN];
+} n25dPhysicsDictionaryEntry;
+
+typedef struct n25dPhysicsInput
+{
+	char id[N25D_PHYSICS_ID_LEN];
+	double weight;
+	int32_t type; // enum n25dPhysicsType
+	int32_t reflect;
+} n25dPhysicsInput;
+
+typedef struct n25dPhysicsOutput
+{
+	char id[N25D_PHYSICS_ID_LEN];
+	int32_t vertexIndex;
+	double scale;
+	double weight;
+	int32_t type; // enum n25dPhysicsType
+	int32_t reflect;
+} n25dPhysicsOutput;
+
+typedef struct n25dPhysicsVertex
+{
+	n25dPhysicsVec position;
+	double mobility;
+	double delay;
+	double acceleration;
+	double radius;
+} n25dPhysicsVertex;
+
+typedef struct n25dPhysicsSetting
+{
+	char id[N25D_PHYSICS_ID_LEN];
+	int32_t inputBase;
+	int32_t outputBase;
+	int32_t vertexBase;
+	n25dPhysicsInput* inputs;
+	int32_t inputCount;
+	n25dPhysicsOutput* outputs;
+	int32_t outputCount;
+	n25dPhysicsVertex* vertices;
+	int32_t vertexCount;
+	n25dPhysicsRange normalizationPosition;
+	n25dPhysicsRange normalizationAngle;
+} n25dPhysicsSetting;
+
+typedef struct n25dPhysics
+{
+	int32_t version; // source definition version; currently 3
+	//Fps is provenance metadata. Evaluation always uses the fixed 30 Hz rate.
+	double fps;
+	n25dPhysicsVec gravity;
+	n25dPhysicsVec wind;
+	n25dPhysicsDictionaryEntry* dictionary;
+	int32_t dictionaryCount;
+	n25dPhysicsSetting* settings;
+	int32_t settingCount;
+	int32_t inputCount;
+	int32_t outputCount;
+	int32_t vertexCount;
+} n25dPhysics;
+//////////////////////////////////////////////////////////////////////////
 // n25dModel 
 //////////////////////////////////////////////////////////////////////////
+//ABI restriction: native physics extends this public by-value layout. Recompile
+//all consumers with the current headers and link n25dphysics.c; old binaries
+//must not be mixed with this library, especially when copying n25dModel by value.
 struct n25dModel
 {
 	//Position
@@ -262,5 +365,11 @@ struct n25dModel
 	n25dMotion* nMotion;
 	n25dEvaluatorBand* nEvaluatorBand;
 	char* nModelName;
+	//Optional self-contained native physics definition. Appended to preserve
+	//existing field offsets. The model owns all arrays in nPhysics; spring
+	//state is not part of the model. nPhysicsPresent distinguishes an absent
+	//definition from a present, valid empty definition.
+	n25dPhysics nPhysics;
+	int32_t nPhysicsPresent;
 };
 typedef struct n25dModel n25dModel;

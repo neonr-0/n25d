@@ -141,6 +141,9 @@ n25dModel* n25dModelInit(n25dModel* p_n25dmodel, float width, float height)
 	p_n25dmodel->nEvaluatorBand = (void*)0;
 	p_n25dmodel->nEvaluatorBandC = (int32_t)0;
 	p_n25dmodel->nEvaluatorBandCMAX = (int32_t)0;
+	//embedded native physics definition
+	memset(&p_n25dmodel->nPhysics, 0, sizeof(p_n25dmodel->nPhysics));
+	p_n25dmodel->nPhysicsPresent = (int32_t)0;
 	return p_n25dmodel;
 }
 n25dModel* n25dModelNew(float width, float height)
@@ -182,15 +185,71 @@ char* n25dModelGetName(n25dModel* p_n25dModel, int32_t* name_len)
 		*name_len = p_n25dModel->nModelNameLen;
 	return p_n25dModel->nModelName;
 }
+
+int32_t n25dModelSetPhysics(n25dModel* p_n25dModel, const n25dPhysics* physics)
+{
+	n25dPhysics copy = { 0 };
+	if (p_n25dModel == NULL)
+		return -1;
+	if (physics == NULL)
+	{
+		n25dPhysicsFree(&p_n25dModel->nPhysics);
+		p_n25dModel->nPhysicsPresent = 0;
+		return 0;
+	}
+	if (n25dPhysicsClone(&copy, physics) != 0)
+		return -1;
+	n25dPhysicsFree(&p_n25dModel->nPhysics);
+	p_n25dModel->nPhysics = copy;
+	p_n25dModel->nPhysicsPresent = 1;
+	return 0;
+}
+
+int32_t n25dModelSetPhysicsBinary(n25dModel* p_n25dModel, const void* data, int32_t dataLen)
+{
+	n25dPhysics parsed = { 0 };
+	if (p_n25dModel == NULL)
+		return -1;
+	if (dataLen == 0)
+	{
+		n25dPhysicsFree(&p_n25dModel->nPhysics);
+		p_n25dModel->nPhysicsPresent = 0;
+		return 0;
+	}
+	if (data == NULL || dataLen < 0 ||
+		n25dPhysicsDeserialize(data, dataLen, &parsed) != 0)
+		return -1;
+	n25dPhysicsFree(&p_n25dModel->nPhysics);
+	p_n25dModel->nPhysics = parsed;
+	p_n25dModel->nPhysicsPresent = 1;
+	return 0;
+}
+
+const n25dPhysics* n25dModelGetPhysics(const n25dModel* p_n25dModel)
+{
+	if (p_n25dModel == NULL || !p_n25dModel->nPhysicsPresent)
+		return NULL;
+	return &p_n25dModel->nPhysics;
+}
 //Parts section
 int32_t n25dPartNew(n25dModel* p_n25dModel, n25dTexture in_texture, float x, float y, float width, float height)
 {
 	if (p_n25dModel->nPart == NULL)//allocate memory
-		p_n25dModel->nPart = n25dMemoryDynHelper(p_n25dModel->nPart, sizeof(n25dPart),
+	{
+		n25dPart* grown = n25dMemoryDynHelper(p_n25dModel->nPart, sizeof(n25dPart),
 			&p_n25dModel->nPartCount_max, MAX_ALLOC_N25D_PARTS);
+		if (grown == NULL)
+			return -1;
+		p_n25dModel->nPart = grown;
+	}
 	if (p_n25dModel->nPartCount == p_n25dModel->nPartCount_max)//Allocate more memory if need
-		p_n25dModel->nPart = n25dMemoryDynHelper(p_n25dModel->nPart, sizeof(n25dPart),
+	{
+		n25dPart* grown = n25dMemoryDynHelper(p_n25dModel->nPart, sizeof(n25dPart),
 			&p_n25dModel->nPartCount_max, MAX_ALLOC_N25D_PARTS);
+		if (grown == NULL)
+			return -1;
+		p_n25dModel->nPart = grown;
+	}
 
 	assert(p_n25dModel->nPart != NULL);//Part is not initialized or out of memory
 	if (p_n25dModel->nPart == NULL) return -1;//release check: negative return means out of memory
@@ -595,6 +654,7 @@ void n25dModelFree(n25dModel* p_n25dModel)
 	free(p_n25dModel->nParam);
 	free(p_n25dModel->nPose);
 	free(p_n25dModel->nMotion);
+	n25dPhysicsFree(&p_n25dModel->nPhysics);
 	free(p_n25dModel->nModelName);
 	free(p_n25dModel);
 }
@@ -629,25 +689,33 @@ int32_t n25dGetTransformedVertexData(n25dModel* p_n25dModel, int32_t partID, flo
 //Helpers
 void* n25dMemoryDynHelper(void* MemPointer, size_t MemorySize, int32_t* MaximumMemory, int32_t MemoryStep)
 {
+	int64_t newMaximum;
+	size_t byteSize;
+	void* tmp;
+
+	if (MaximumMemory == NULL || MemorySize == 0 || MemoryStep <= 0)
+		return NULL;
 	if (MemPointer == NULL)
-	{
-		void* tmp = malloc(MemoryStep * MemorySize);
-		if (tmp != NULL)
-			*MaximumMemory = MemoryStep;
-		return tmp;
-	}
+		newMaximum = MemoryStep;
 	else
 	{
-		*MaximumMemory += MemoryStep;
-		void* tmp = realloc(MemPointer, (*MaximumMemory) * MemorySize);
-		if (tmp == NULL)
-		{
-			*MaximumMemory -= MemoryStep; //Roll back, realloc failed
-			return NULL;// failed
-		}
-		else
-			return tmp;
+		if (*MaximumMemory < 0)
+			return NULL;
+		newMaximum = (int64_t)*MaximumMemory + (int64_t)MemoryStep;
 	}
+	if (newMaximum <= 0 || newMaximum > (int64_t)INT32_MAX ||
+		(uint64_t)newMaximum > (uint64_t)SIZE_MAX / (uint64_t)MemorySize)
+		return NULL;
+	byteSize = (size_t)newMaximum * MemorySize;
+
+	if (MemPointer == NULL)
+		tmp = malloc(byteSize);
+	else
+		tmp = realloc(MemPointer, byteSize);
+	if (tmp != NULL)
+		*MaximumMemory = (int32_t)newMaximum;
+	// On failure the old allocation and capacity remain unchanged.
+	return tmp;
 }
 static float n25dClamp01(float value)
 {
@@ -712,11 +780,21 @@ int32_t n25dModelParamNew(n25dModel* p_n25dModel, char* name, int32_t name_len, 
 	if (name_len < 0 || name_len > (int32_t)MAX_PARAM_NAME || (name_len > 0 && name == NULL))
 		return -1;
 	if (p_n25dModel->nParam == NULL)//allocate memory
-		p_n25dModel->nParam = n25dMemoryDynHelper(p_n25dModel->nParam, sizeof(n25dParam),
+	{
+		n25dParam* grown = n25dMemoryDynHelper(p_n25dModel->nParam, sizeof(n25dParam),
 			&p_n25dModel->nParamCMAX, MAX_ALLOC_N25D_PARAMS);
+		if (grown == NULL)
+			return -1;
+		p_n25dModel->nParam = grown;
+	}
 	if (p_n25dModel->nParamC == p_n25dModel->nParamCMAX)//Allocate more memory if need
-		p_n25dModel->nParam = n25dMemoryDynHelper(p_n25dModel->nParam, sizeof(n25dParam),
+	{
+		n25dParam* grown = n25dMemoryDynHelper(p_n25dModel->nParam, sizeof(n25dParam),
 			&p_n25dModel->nParamCMAX, MAX_ALLOC_N25D_PARAMS);
+		if (grown == NULL)
+			return -1;
+		p_n25dModel->nParam = grown;
+	}
 
 	assert(p_n25dModel->nParam != NULL);//Param is not initialized or out of memory
 
@@ -850,11 +928,21 @@ int32_t n25dModelPoseNew(n25dModel* p_n25dModel, char* name, int32_t name_len)
 	if (name_len < 0 || name_len > (int32_t)MAX_POSE_NAME || (name_len > 0 && name == NULL))
 		return -1;
 	if (p_n25dModel->nPose == NULL)//allocate memory
-		p_n25dModel->nPose = n25dMemoryDynHelper(p_n25dModel->nPose, sizeof(n25dPose),
+	{
+		n25dPose* grown = n25dMemoryDynHelper(p_n25dModel->nPose, sizeof(n25dPose),
 			&p_n25dModel->nPoseCMAX, MAX_ALLOC_N25D_POSES);
+		if (grown == NULL)
+			return -1;
+		p_n25dModel->nPose = grown;
+	}
 	if (p_n25dModel->nPoseC == p_n25dModel->nPoseCMAX)//Allocate more memory if need
-		p_n25dModel->nPose = n25dMemoryDynHelper(p_n25dModel->nPose, sizeof(n25dPose),
+	{
+		n25dPose* grown = n25dMemoryDynHelper(p_n25dModel->nPose, sizeof(n25dPose),
 			&p_n25dModel->nPoseCMAX, MAX_ALLOC_N25D_POSES);
+		if (grown == NULL)
+			return -1;
+		p_n25dModel->nPose = grown;
+	}
 	if (p_n25dModel->nPose == NULL) return -1;
 
 	//Initialize the new pose slot (append-only: index nPoseC is never reused)
@@ -888,8 +976,13 @@ int32_t n25dModelPoseAddParam(n25dModel* p_n25dModel, int32_t poseID, int32_t pa
 		return -1;
 	n25dPose* p = &p_n25dModel->nPose[poseID];
 	if (p->entryC == p->entryCMAX)//Allocate more memory if need
-		p->entries = n25dMemoryDynHelper(p->entries, sizeof(n25dPoseParam),
+	{
+		n25dPoseParam* grown = n25dMemoryDynHelper(p->entries, sizeof(n25dPoseParam),
 			&p->entryCMAX, MAX_ALLOC_N25D_POSE_ENTRIES);
+		if (grown == NULL)
+			return -1;
+		p->entries = grown;
+	}
 	if (p->entries == NULL)
 		return -1;
 	p->entries[p->entryC].param_id = paramID;
@@ -1773,11 +1866,21 @@ void n25dInstanceUpdate(n25dInstance* instance, float dt)
 int32_t n25dPartParamNew(n25dPart* pPart)
 {
 	if (pPart->n25dMeshParam == NULL)//allocate memory
-		pPart->n25dMeshParam = n25dMemoryDynHelper(pPart->n25dMeshParam, sizeof(n25dMatrixTransform),
+	{
+		n25dMatrixTransform* grown = n25dMemoryDynHelper(pPart->n25dMeshParam, sizeof(n25dMatrixTransform),
 			&pPart->n25dMeshParamCMAX, MAX_ALLOC_N25D_PARAMS);
+		if (grown == NULL)
+			return -1;
+		pPart->n25dMeshParam = grown;
+	}
 	if (pPart->n25dMeshParamC == pPart->n25dMeshParamCMAX)//Allocate more memory if need
-		pPart->n25dMeshParam = n25dMemoryDynHelper(pPart->n25dMeshParam, sizeof(n25dMatrixTransform),
+	{
+		n25dMatrixTransform* grown = n25dMemoryDynHelper(pPart->n25dMeshParam, sizeof(n25dMatrixTransform),
 			&pPart->n25dMeshParamCMAX, MAX_ALLOC_N25D_PARAMS);
+		if (grown == NULL)
+			return -1;
+		pPart->n25dMeshParam = grown;
+	}
 	if (pPart->n25dMeshParam == NULL || pPart->n25dMeshParamC >= pPart->n25dMeshParamCMAX)
 		return -1;//Part is not initialized or out of memory
 
@@ -2349,6 +2452,11 @@ void n25dModelTransformation(n25dModel* p_n25dModel, int32_t ParamID, float f_pa
 		f_param = p_n25dModel->nParam[ParamID].param_max;
 	if (f_param <= p_n25dModel->nParam[ParamID].param_min)
 		f_param = p_n25dModel->nParam[ParamID].param_min;
+
+	//Ignored parameter entries may carry NaN defaults. Do not let 0 * NaN
+	//contaminate angle or vertex data; leave the previous bus value unchanged.
+	if (!isfinite((double)f_param))
+		return;
 
 	p_n25dModel->nParam[ParamID].param_cur = f_param;
 	//Calculate transformation for each part of this parameter

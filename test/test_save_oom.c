@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include "n25d.h"
 #include "n25dfile.h"
 
@@ -167,6 +168,42 @@ int main(void)
 		CHECK(n25dPartGetParamVertexPosPwlKeyCount(pwl, part, param) == 2,
 			"oom: failed PWL replacement preserves old track");
 		n25dModelFree(pwl);
+	}
+
+	{
+		// The next 15360-element growth is exactly INT32_MAX + 1. The old
+		// implementation overflows before realloc and then rolls back with
+		// another signed overflow; the checked helper must not call realloc.
+		int32_t capacity = INT32_MAX - (int32_t)MAX_BUFFER + 1;
+		int32_t oldCapacity = capacity;
+		unsigned char* old = (unsigned char*)malloc(1);
+		void* grown;
+		CHECK(old != NULL, "oom: boundary fixture allocated");
+		if (old != NULL)
+		{
+			old[0] = 0x5a;
+			realloc_calls = 0;
+			fail_realloc_at = 0;
+			grown = n25dMemoryDynHelper(old, sizeof(*old), &capacity, MAX_BUFFER);
+			fail_realloc_at = -1;
+			CHECK(grown == NULL && capacity == oldCapacity && realloc_calls == 0 &&
+				old[0] == 0x5a,
+				"oom: near-INT32_MAX growth fails before realloc and preserves state");
+			free(old);
+		}
+	}
+
+	{
+		// 2 * (SIZE_MAX / 2 + 1) wraps to zero in size_t. Reject the
+		// byte-size overflow instead of allocating a zero-sized block.
+		int32_t capacity = 0;
+		int oldMallocCalls = malloc_calls;
+		void* result;
+		fail_malloc_at = -1;
+		result = n25dMemoryDynHelper(NULL, SIZE_MAX / 2 + 1, &capacity, 2);
+		CHECK(result == NULL && capacity == 0 && malloc_calls == oldMallocCalls,
+			"oom: helper rejects byte-size overflow before malloc");
+		free(result);
 	}
 
 	if (fails == 0)

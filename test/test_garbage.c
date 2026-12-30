@@ -10,12 +10,14 @@ static void expect_null(const char* what, n25dModel* m)
 {
     if (m) { printf("FAIL %s: got model (parts=%d)\n", what, m->nPartCount); fails++; }
     else printf("PASS %s: NULL\n", what);
+    n25dModelFree(m);
 }
 static void expect_ok(const char* what, n25dModel* m, int want_parts)
 {
     if (!m) { printf("FAIL %s: NULL\n", what); fails++; }
     else if (m->nPartCount != want_parts) { printf("FAIL %s: parts=%d want %d\n", what, m->nPartCount, want_parts); fails++; }
     else printf("PASS %s: parts=%d\n", what, m->nPartCount);
+    n25dModelFree(m);
 }
 
 int main(void)
@@ -70,6 +72,9 @@ int main(void)
             l->nPart[0].TextureID.id==1 && l->nPart[1].TextureID.id==2 && l->nPart[2].TextureID.id==3)
             printf("PASS roundtrip-3parts: len=%d tex ok\n", len);
         else { printf("FAIL roundtrip-3parts: %p parts=%d\n", (void*)l, l?l->nPartCount:-1); fails++; }
+        n25dModelFree(l);
+        n25dModelFree(m);
+        free(buf);
     }
     {
         n25dModel* m = NULL;
@@ -88,6 +93,8 @@ int main(void)
         int32_t rc2 = n25dLoadFromFileA(&m, "/tmp/n25d_rt.bin");
         if (rc == 0 && rc2 == 0 && m && m->nPartCount == 1 && m->nPart[0].TextureID.id == 9) printf("PASS file-roundtrip\n");
         else { printf("FAIL file-roundtrip: rc=%d rc2=%d m=%p\n", rc, rc2, (void*)m); fails++; }
+        n25dModelFree(m);
+        n25dModelFree(s);
     }
     {
         // v2 stream missing the Begin marker (first marker is ModelName) -> NULL
@@ -97,7 +104,7 @@ int main(void)
         g[4] = 2;                    // version 2
         g[20] = 1;                   // first marker: ModelName (v2 value), no Begin
         g[24] = 0;                   // name length 0
-        g[28] = 18;                  // n25FileT_EOF
+        g[28] = 20;                  // n25FileT_EOF
         expect_null("v2-no-begin", n25dLoadFromMemory(g, 32));
     }
     {
@@ -111,7 +118,7 @@ int main(void)
         g[28] = 0;                   // name length 0
         g[32] = 8;                   // n25FileT_ModelGroups (reserved, no payload)
         g[36] = 10;                  // n25FileT_ModelMotions (section start, no payload)
-        g[40] = 18;                  // n25FileT_EOF
+        g[40] = 20;                  // n25FileT_EOF
         expect_ok("v2-section-starts", n25dLoadFromMemory(g, 44), 0);
     }
     {
@@ -145,6 +152,33 @@ int main(void)
         expect_null("v2-old-draft-eof-16-rejected", n25dLoadFromMemory(g, 36));
     }
     {
+        // v2 physics start without its required payload -> NULL
+        int8_t g[64];
+        memset(g, 0, sizeof(g));
+        memcpy(g, "\x25\x25\x0d\xfe", 4);
+        g[4] = 2;
+        g[20] = 0;                   // n25FileT_Begin
+        g[24] = 1;                   // n25FileT_ModelName
+        g[28] = 0;                   // name length 0
+        g[32] = 18;                  // n25FileT_ModelPhysics
+        g[36] = 20;                  // n25FileT_EOF
+        expect_null("v2-physics-without-payload", n25dLoadFromMemory(g, 40));
+    }
+    {
+        // v2 duplicate physics start -> NULL
+        int8_t g[64];
+        memset(g, 0, sizeof(g));
+        memcpy(g, "\x25\x25\x0d\xfe", 4);
+        g[4] = 2;
+        g[20] = 0;                   // n25FileT_Begin
+        g[24] = 1;                   // n25FileT_ModelName
+        g[28] = 0;                   // name length 0
+        g[32] = 18;                  // n25FileT_ModelPhysics
+        g[36] = 18;                  // duplicate start
+        g[40] = 20;                  // n25FileT_EOF
+        expect_null("v2-duplicate-physics-start", n25dLoadFromMemory(g, 44));
+    }
+    {
         // v2 unknown marker value (99) -> NULL
         int8_t g[64];
         memset(g, 0, sizeof(g));
@@ -154,7 +188,7 @@ int main(void)
         g[24] = 1;                   // n25FileT_ModelName
         g[28] = 0;                   // name length 0
         g[32] = 99;                  // unknown marker
-        g[36] = 18;                  // n25FileT_EOF
+        g[36] = 20;                  // n25FileT_EOF
         expect_null("v2-unknown-marker", n25dLoadFromMemory(g, 40));
     }
     {
@@ -191,7 +225,7 @@ int main(void)
         g[24] = 0;                   // n25FileT_Begin (second time)
         g[28] = 1;                   // n25FileT_ModelName
         g[32] = 0;                   // name length 0
-        g[36] = 18;                  // n25FileT_EOF
+        g[36] = 20;                  // n25FileT_EOF
         expect_null("v2-double-begin", n25dLoadFromMemory(g, 40));
     }
     {
@@ -203,7 +237,7 @@ int main(void)
         g[20] = 1;                   // n25FileT_ModelName (first marker)
         g[24] = 0;                   // name length 0
         g[28] = 0;                   // n25FileT_Begin (too late)
-        g[32] = 18;                  // n25FileT_EOF
+        g[32] = 20;                  // n25FileT_EOF
         expect_null("v2-begin-after-data", n25dLoadFromMemory(g, 36));
     }
     {
@@ -227,8 +261,8 @@ int main(void)
         g[20] = 0;                   // n25FileT_Begin
         g[24] = 1;                   // n25FileT_ModelName
         g[28] = 0;                   // name length 0
-        g[32] = 18;                  // n25FileT_EOF
-        g[36] = 18;                  // n25FileT_EOF (trailing data)
+        g[32] = 20;                  // n25FileT_EOF
+        g[36] = 20;                  // n25FileT_EOF (trailing data)
         expect_null("v2-data-after-eof", n25dLoadFromMemory(g, 40));
     }
     printf(fails ? "RESULT: %d FAILURES\n" : "RESULT: ALL PASS\n", fails);

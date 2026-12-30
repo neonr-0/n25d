@@ -46,6 +46,13 @@
 #define MAX_ALLOC_N25D_POSES 8
 #define MAX_ALLOC_N25D_POSE_ENTRIES 8
 #define MAX_MOTION_NAME 128 //max motion name length in bytes (enforced by n25dModelMotionNew + loader)
+#define N25D_MAX_PHYSICS_BYTES (16 * 1024 * 1024) //bounded native definition payload
+//Native physics payload envelope. The body is a deterministic scalar encoding,
+//not a raw C struct dump. All integer and IEEE-754 fields are little-endian.
+#define N25D_PHYSICS_MAGIC "N25DPHY1"
+#define N25D_PHYSICS_MAGIC_SIZE 8
+#define N25D_PHYSICS_HEADER_SIZE 16
+#define N25D_PHYSICS_BINARY_VERSION 1
 #define MAX_ALLOC_N25D_MOTIONS 8
 #define MAX_ALLOC_N25D_MOTION_CURVES 8
 #define MAX_ALLOC_N25D_MOTION_KEYS 16
@@ -74,6 +81,37 @@ void n25dModelSetName(n25dModel* p_n25dmodel, char* charA, int32_t charLen);
 // Borrowed model name; name_len is authoritative. NULL/-1 on a NULL model.
 // Pointer valid until the next n25dModelSetName or model free; do not free.
 char* n25dModelGetName(n25dModel* p_n25dModel, int32_t* name_len);
+
+//Native physics definition ownership and binary representation.
+//A definition owns its dictionary, settings, and entry arrays. It does not
+//own spring positions, velocities, or a simulation clock.
+int32_t n25dPhysicsValidate(const n25dPhysics* physics);
+void n25dPhysicsFree(n25dPhysics* physics);
+//Deep-copy a definition into a zero-initialized/freed output. A NULL source
+//clears out. On failure out is empty. The source remains caller-owned; source
+//and out may alias for a self-clone.
+int32_t n25dPhysicsClone(n25dPhysics* out, const n25dPhysics* source);
+//Serialize the complete definition into a deterministic native binary payload.
+//The caller owns *outData and must free it. No pointers or struct padding are
+//written; strings are length-prefixed and scalars are little-endian.
+int32_t n25dPhysicsSerialize(const n25dPhysics* physics, void** outData, int32_t* outLen);
+//Deserialize and validate one native payload. dataLen is authoritative; input
+//need not be NUL-terminated and may contain embedded NUL scalar bytes. On
+//success out owns deep copies of all strings/arrays; on failure out is empty.
+//The caller must free an existing out before reusing it for another decode.
+int32_t n25dPhysicsDeserialize(const void* data, int32_t dataLen, n25dPhysics* out);
+
+//Install a deep copy of a native definition. NULL clears the model definition.
+//Invalid input/allocation failure leaves the previous definition unchanged.
+int32_t n25dModelSetPhysics(n25dModel* p_n25dModel, const n25dPhysics* physics);
+//Install a native binary payload by deserializing it into model-owned storage.
+//Zero length clears; NULL with positive length is invalid. Other invalid,
+//truncated, or malformed payloads return -1 and leave the previous definition
+//unchanged. Embedded NUL bytes are permitted.
+int32_t n25dModelSetPhysicsBinary(n25dModel* p_n25dModel, const void* data, int32_t dataLen);
+//Borrowed native definition; NULL when absent or for a NULL model. The pointer
+//and its arrays are valid until the next physics setter or model free; do not free.
+const n25dPhysics* n25dModelGetPhysics(const n25dModel* p_n25dModel);
 #pragma region n25dParts
 //////////////////////////////////////////////////////////////////////////
 // Parts section
@@ -616,6 +654,7 @@ n25dTexture n25dTexture_id(uint32_t id);
 //////////////////////////////////////////////////////////////////////////
 // n25dMemoryDynHelper(void* MemPointer, size_t MemorySize, int32_t* MaximumMemory, int32_t MemoryStep)
 // return reallocated memory pointer or zero if failed
+// On failure, *MaximumMemory is unchanged; retain MemPointer for cleanup or retry.
 //	parameters:
 //				MemPointer - Memory pointer to increase
 //				MemorySize - size of element
