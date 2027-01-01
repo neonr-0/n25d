@@ -76,6 +76,23 @@ struct n25dInstance
 	int32_t queue[N25D_INSTANCE_MAX_QUEUE];
 	int32_t queue_head;
 	int32_t queue_count;
+	//Automatic physics is runtime-only. The model owns the native definition;
+	//this instance owns springs and the non-physics/published bus snapshots.
+	n25dPhysicsState physics_state;
+	//Instance-level configuration survives StateFree so removal/replacement and
+	//reset retries do not silently restore enabled defaults.
+	n25dPhysicsDeadzoneConfig physics_deadzone;
+	int32_t physics_active;
+	float* physics_base_values;
+	float* physics_published_values;
+	unsigned char* physics_output_owned;
+	int32_t physics_param_count;
+	int32_t physics_param_capacity;
+	double physics_accumulator;
+	int32_t physics_dirty;
+	n25dPhysicsVec physics_gravity;
+	n25dPhysicsVec physics_wind;
+	int32_t physics_force_valid;
 };
 
 //Internal 2D affine helpers (file-local).
@@ -1365,6 +1382,642 @@ void n25dModelSampleMotion(n25dModel* p_n25dModel, int32_t motionID, float time)
 	n25dModelApplyParams(p_n25dModel);
 }
 
+// Automatic native physics for one instance. The definition remains model-owned;
+// springs and both bus snapshots are instance-owned and are not serialized.
+static void n25dInstancePhysicsFreeState(n25dInstance* instance)
+{
+	if (instance == NULL)
+		return;
+	n25dPhysicsStateFree(&instance->physics_state);
+	free(instance->physics_base_values);
+	free(instance->physics_published_values);
+	free(instance->physics_output_owned);
+	instance->physics_base_values = NULL;
+	instance->physics_published_values = NULL;
+	instance->physics_output_owned = NULL;
+	instance->physics_param_count = 0;
+	instance->physics_param_capacity = 0;
+	instance->physics_accumulator = 0.0;
+	instance->physics_dirty = 0;
+	memset(&instance->physics_gravity, 0, sizeof(instance->physics_gravity));
+	memset(&instance->physics_wind, 0, sizeof(instance->physics_wind));
+	instance->physics_force_valid = 0;
+	instance->physics_active = 0;
+}
+
+static void n25dInstancePhysicsMarkOutputs(n25dInstance* instance)
+{
+	int32_t i, s, j;
+	if (instance == NULL || instance->physics_param_count <= 0 ||
+		instance->physics_output_owned == NULL)
+		return;
+	for (i = 0; i < instance->physics_param_count; i++)
+		instance->physics_output_owned[i] = 0;
+	for (s = 0; s < instance->model->nPhysics.settingCount; s++)
+	{
+		const n25dPhysicsSetting* setting = &instance->model->nPhysics.settings[s];
+		for (j = 0; j < setting->outputCount; j++)
+		{
+			const char* id = setting->outputs[j].id;
+			int32_t paramID = n25dModelGetParamID(instance->model, (char*)id,
+				(int32_t)strlen(id));
+			if (paramID >= 0 && paramID < instance->physics_param_count)
+				instance->physics_output_owned[paramID] = 1;
+		}
+	}
+}
+
+static int32_t n25dInstancePhysicsValueEqual(double a, double b)
+{
+	return a == b || (isnan(a) && isnan(b));
+}
+
+static int32_t n25dInstancePhysicsParamReferenced(const n25dInstance* instance, int32_t paramID)
+{
+	const n25dPhysics* definition;
+	int32_t s, i;
+	if (instance == NULL || instance->model == NULL || paramID < 0 ||
+		paramID >= instance->model->nParamC)
+		return 0;
+	definition = n25dModelGetPhysics(instance->model);
+	if (definition == NULL)
+		return 0;
+	for (s = 0; s < definition->settingCount; s++)
+	{
+		const n25dPhysicsSetting* setting = &definition->settings[s];
+		for (i = 0; i < setting->inputCount; i++)
+			if (n25dModelGetParamID(instance->model, (char*)setting->inputs[i].id,
+				(int32_t)strlen(setting->inputs[i].id)) == paramID)
+				return 1;
+		for (i = 0; i < setting->outputCount; i++)
+			if (n25dModelGetParamID(instance->model, (char*)setting->outputs[i].id,
+				(int32_t)strlen(setting->outputs[i].id)) == paramID)
+				return 1;
+	}
+	return 0;
+}
+
+//Unreferenced NaNs compare equal in snapshots. A referenced NaN remains dirty
+//so the fast path cannot skip the validator that rejects it.
+static int32_t n25dInstancePhysicsSnapshotEqual(const n25dInstance* instance,
+	int32_t paramID, double a, double b)
+{
+	if (a == b)
+		return 1;
+	if (!isnan(a) || !isnan(b))
+		return 0;
+	return !n25dInstancePhysicsParamReferenced(instance, paramID);
+}
+
+//Raw writers do not call back into the instance. A changed value requests
+//publication; the next update observes it against the wake thresholds.
+static void n25dInstancePhysicsNoteWrites(n25dInstance* instance)
+{
+	int32_t i;
+	if (instance == NULL || !instance->physics_active || instance->model == NULL ||
+		instance->physics_published_values == NULL)
+		return;
+	for (i = 0; i < instance->physics_param_count; i++)
+	{
+		float current = instance->model->nParam[i].param_cur;
+		if (!n25dInstancePhysicsSnapshotEqual(instance, i, current,
+			instance->physics_published_values[i]))
+			instance->physics_dirty = 1;
+	}
+}
+
+static int32_t n25dInstancePhysicsForcesChanged(const n25dInstance* instance)
+{
+	const n25dPhysics* definition;
+	if (instance == NULL || instance->model == NULL)
+		return 0;
+	definition = n25dModelGetPhysics(instance->model);
+	if (definition == NULL)
+		return 0;
+	if (!instance->physics_force_valid)
+		return 1;
+	return !n25dInstancePhysicsValueEqual(definition->gravity.x, instance->physics_gravity.x) ||
+		!n25dInstancePhysicsValueEqual(definition->gravity.y, instance->physics_gravity.y) ||
+		!n25dInstancePhysicsValueEqual(definition->wind.x, instance->physics_wind.x) ||
+		!n25dInstancePhysicsValueEqual(definition->wind.y, instance->physics_wind.y);
+}
+
+static int32_t n25dInstancePhysicsAllCalm(const n25dInstance* instance)
+{
+	int32_t s;
+	if (instance == NULL || !instance->physics_active || instance->model == NULL)
+		return 0;
+	for (s = 0; s < instance->model->nPhysics.settingCount; s++)
+		if (n25dPhysicsStateChainCalm(&instance->physics_state, s) != 1)
+			return 0;
+	return 1;
+}
+
+static int32_t n25dInstancePhysicsReserve(n25dInstance* instance, int32_t count)
+{
+	float* base;
+	float* published;
+	unsigned char* owned;
+	size_t allocationCount;
+	int32_t oldCount = instance->physics_param_count;
+	if (count < 0 || count > N25D_PHYSICS_MAX_PARAMS)
+		return 0;
+	if (count == 0)
+	{
+		instance->physics_param_count = 0;
+		return 1;
+	}
+	if (count <= instance->physics_param_capacity)
+		return 1;
+	allocationCount = (size_t)count;
+	base = (float*)malloc(allocationCount * sizeof(*base));
+	published = (float*)malloc(allocationCount * sizeof(*published));
+	owned = (unsigned char*)calloc(allocationCount, sizeof(*owned));
+	if (base == NULL || published == NULL || owned == NULL)
+	{
+		free(base);
+		free(published);
+		free(owned);
+		return 0;
+	}
+	if (oldCount > 0)
+	{
+		memcpy(base, instance->physics_base_values, (size_t)oldCount * sizeof(*base));
+		memcpy(published, instance->physics_published_values,
+			(size_t)oldCount * sizeof(*published));
+		memcpy(owned, instance->physics_output_owned, (size_t)oldCount * sizeof(*owned));
+	}
+	free(instance->physics_base_values);
+	free(instance->physics_published_values);
+	free(instance->physics_output_owned);
+	instance->physics_base_values = base;
+	instance->physics_published_values = published;
+	instance->physics_output_owned = owned;
+	instance->physics_param_capacity = count;
+	return 1;
+}
+
+//Keep the snapshots in step with append-only model parameters. New entries
+//start at their current values; existing base/published entries are retained.
+static int32_t n25dInstancePhysicsPrepare(n25dInstance* instance)
+{
+	int32_t count;
+	int32_t oldCount;
+	int32_t i;
+	if (instance == NULL || instance->model == NULL)
+		return 0;
+	count = instance->model->nParamC;
+	oldCount = instance->physics_param_count;
+	if (count < 0 || (count > 0 && instance->model->nParam == NULL) ||
+		!n25dInstancePhysicsReserve(instance, count))
+		return 0;
+	if (count != oldCount)
+	{
+		instance->physics_dirty = 1;
+		n25dPhysicsStateWake(&instance->physics_state);
+		if (count > oldCount)
+			for (i = oldCount; i < count; i++)
+			{
+				float value = instance->model->nParam[i].param_cur;
+				instance->physics_base_values[i] = value;
+				instance->physics_published_values[i] = value;
+				instance->physics_output_owned[i] = 0;
+			}
+		instance->physics_param_count = count;
+	}
+	return 1;
+}
+
+//Raw core writers do not notify the instance. Non-output values always become
+//base values; an output becomes a new base only when it differs from the last
+//publication. RestoreBase/CaptureBase disambiguate a same-value raw write.
+static int32_t n25dInstancePhysicsSyncBase(n25dInstance* instance)
+{
+	int32_t i;
+	if (!n25dInstancePhysicsPrepare(instance))
+		return 0;
+	n25dInstancePhysicsNoteWrites(instance);
+	for (i = 0; i < instance->physics_param_count; i++)
+	{
+		float current = instance->model->nParam[i].param_cur;
+		float previous = instance->physics_base_values[i];
+		if (!instance->physics_output_owned[i] ||
+			!n25dInstancePhysicsSnapshotEqual(instance, i, current,
+				instance->physics_published_values[i]))
+			instance->physics_base_values[i] = current;
+		if (!n25dInstancePhysicsSnapshotEqual(instance, i, previous,
+			instance->physics_base_values[i]))
+			instance->physics_dirty = 1;
+	}
+	return 1;
+}
+
+static int32_t n25dInstancePhysicsCaptureBase(n25dInstance* instance)
+{
+	int32_t i;
+	if (!n25dInstancePhysicsPrepare(instance))
+		return 0;
+	n25dInstancePhysicsNoteWrites(instance);
+	for (i = 0; i < instance->physics_param_count; i++)
+	{
+		float value = instance->model->nParam[i].param_cur;
+		//Capture can change either snapshot even when a raw write repeated the
+		//published value. Request publication before the calm fast path can skip.
+		if (!n25dInstancePhysicsSnapshotEqual(instance, i, instance->physics_base_values[i], value) ||
+			!n25dInstancePhysicsSnapshotEqual(instance, i, instance->physics_published_values[i], value))
+			instance->physics_dirty = 1;
+		instance->physics_base_values[i] = value;
+		instance->physics_published_values[i] = value;
+	}
+	return 1;
+}
+
+static int32_t n25dInstancePhysicsRestoreBase(n25dInstance* instance)
+{
+	int32_t i;
+	if (!n25dInstancePhysicsPrepare(instance))
+		return 0;
+	for (i = 0; i < instance->physics_param_count; i++)
+		n25dModelSetParam(instance->model, i, instance->physics_base_values[i]);
+	n25dModelApplyParams(instance->model);
+	for (i = 0; i < instance->physics_param_count; i++)
+		instance->physics_published_values[i] = instance->model->nParam[i].param_cur;
+	//RestoreBase changes the visible bus back to non-physics values. The next
+	//update must publish the calm springs' outputs before the fast path can skip.
+	instance->physics_dirty = 1;
+	return 1;
+}
+
+static n25dPhysicsParam* n25dInstancePhysicsParams(n25dModel* model)
+{
+	n25dPhysicsParam* params;
+	int32_t count = n25dModelGetParamCount(model);
+	int32_t i;
+	if (count < 0 || count > N25D_PHYSICS_MAX_PARAMS)
+		return NULL;
+	params = (n25dPhysicsParam*)calloc((size_t)(count > 0 ? count : 1), sizeof(*params));
+	if (params == NULL)
+		return NULL;
+	for (i = 0; i < count; i++)
+	{
+		params[i].id = n25dModelGetParamName(model, i, &params[i].idLen);
+		params[i].value = n25dModelGetParamValue(model, i);
+		params[i].minimum = n25dModelGetParamMin(model, i);
+		params[i].maximum = n25dModelGetParamMax(model, i);
+		params[i].defaultValue = n25dModelGetParamDef(model, i);
+		if (params[i].idLen < 0 || params[i].idLen >= N25D_PHYSICS_ID_LEN ||
+			(params[i].id == NULL && params[i].idLen != 0))
+		{
+			free(params);
+			return NULL;
+		}
+		if (params[i].idLen == 0)
+			params[i].id = NULL;
+	}
+	return params;
+}
+
+static void n25dInstancePhysicsPublish(n25dInstance* instance,
+	const n25dPhysicsParam* params)
+{
+	int32_t i;
+	for (i = 0; i < instance->physics_param_count; i++)
+		n25dModelSetParam(instance->model, i, params[i].value);
+	//One recompute publishes the complete composed bus; position, rotation,
+	//parent, and alpha stages are not applied again by a separate physics pass.
+	n25dModelApplyParams(instance->model);
+	for (i = 0; i < instance->physics_param_count; i++)
+		instance->physics_published_values[i] = instance->model->nParam[i].param_cur;
+	instance->physics_dirty = 0;
+}
+
+static int32_t n25dInstancePhysicsInit(n25dInstance* instance)
+{
+	const n25dPhysics* definition;
+	n25dPhysicsParam* params = NULL;
+	char msg[256];
+	int32_t count;
+	if (instance == NULL || instance->model == NULL)
+		return 0;
+	definition = n25dModelGetPhysics(instance->model);
+	if (definition == NULL)
+		return 1; //No definition: motion-only instance, no physics allocation.
+	msg[0] = 0;
+	if (n25dPhysicsStateInit(&instance->physics_state, definition, msg, sizeof(msg)) != 0)
+		goto fail;
+	if (n25dPhysicsStateSetDeadzone(&instance->physics_state,
+		&instance->physics_deadzone) != 0)
+		goto fail;
+	instance->physics_active = 1;
+	if (!n25dInstancePhysicsPrepare(instance))
+		goto fail;
+	//Snapshot growth retains the active definition's map so ResetPhysics can
+	//synchronize its old base. Refresh ownership only for the new definition.
+	n25dInstancePhysicsMarkOutputs(instance);
+	count = instance->model->nParamC;
+	params = n25dInstancePhysicsParams(instance->model);
+	if (params == NULL)
+		goto fail;
+	//A zero-dt evaluation validates every referenced input/output ID without
+	//advancing the newly initialized springs.
+	if (n25dPhysicsEvaluate(definition, &instance->physics_state, params, count,
+		0.0, msg, sizeof(msg)) != 0)
+	{
+		free(params);
+		params = NULL;
+		goto fail;
+	}
+	free(params);
+	params = NULL;
+	if (!n25dInstancePhysicsCaptureBase(instance))
+		goto fail;
+	instance->physics_gravity = definition->gravity;
+	instance->physics_wind = definition->wind;
+	instance->physics_force_valid = 1;
+	instance->physics_dirty = 1;
+	return 1;
+
+fail:
+	free(params);
+	n25dInstancePhysicsFreeState(instance);
+	return 0;
+}
+
+//Internal motion writers run against the saved non-physics bus. This prevents
+//a previous physics publication from becoming the next motion/blend base.
+static int32_t n25dInstancePhysicsBeforeMotion(n25dInstance* instance)
+{
+	if (instance == NULL || !instance->physics_active)
+		return 1;
+	return n25dInstancePhysicsSyncBase(instance) &&
+		n25dInstancePhysicsRestoreBase(instance);
+}
+
+static int32_t n25dInstancePhysicsAfterMotion(n25dInstance* instance)
+{
+	if (instance == NULL || !instance->physics_active)
+		return 1;
+	return n25dInstancePhysicsCaptureBase(instance);
+}
+
+int32_t n25dInstanceCapturePhysicsBase(n25dInstance* instance)
+{
+	if (instance == NULL)
+		return -1;
+	if (!instance->physics_active)
+		return 0;
+	return n25dInstancePhysicsCaptureBase(instance) ? 0 : -1;
+}
+
+int32_t n25dInstanceRestorePhysicsBase(n25dInstance* instance)
+{
+	if (instance == NULL)
+		return -1;
+	if (!instance->physics_active)
+		return 0;
+	return n25dInstancePhysicsRestoreBase(instance) ? 0 : -1;
+}
+
+int32_t n25dInstanceResetPhysics(n25dInstance* instance)
+{
+	n25dInstance next;
+	float* published = NULL;
+	int32_t count, i;
+	if (instance == NULL || instance->model == NULL)
+		return -1;
+	count = instance->model->nParamC;
+	if (count < 0 || (count > 0 && instance->model->nParam == NULL))
+		return -1;
+	//Removing the definition cannot fail during re-init. Keep the original
+	//removal path allocation-free after a successful base synchronization.
+	if (n25dModelGetPhysics(instance->model) == NULL)
+	{
+		if (!n25dInstancePhysicsBeforeMotion(instance))
+			return -1;
+		n25dInstancePhysicsFreeState(instance);
+		return 0;
+	}
+	//Save the visible bus before restoring the base. The replacement instance
+	//is initialized separately so the old state remains available on failure.
+	published = (float*)malloc((size_t)(count > 0 ? count : 1) * sizeof(*published));
+	if (published == NULL)
+		return -1;
+	for (i = 0; i < count; i++)
+		published[i] = instance->model->nParam[i].param_cur;
+	if (!n25dInstancePhysicsBeforeMotion(instance))
+	{
+		free(published);
+		return -1;
+	}
+	memset(&next, 0, sizeof(next));
+	next.model = instance->model;
+	next.physics_deadzone = instance->physics_deadzone;
+	if (!n25dInstancePhysicsInit(&next))
+	{
+		//Re-init failed after the base restore. Put the visible publication back
+		//and retain the old springs/snapshots for RestoreBase and a later retry.
+		for (i = 0; i < count; i++)
+			n25dModelSetParam(instance->model, i, published[i]);
+		n25dModelApplyParams(instance->model);
+		if (instance->physics_active && instance->physics_published_values != NULL &&
+			instance->physics_param_count == count)
+			for (i = 0; i < count; i++)
+				instance->physics_published_values[i] = instance->model->nParam[i].param_cur;
+		free(published);
+		return -1;
+	}
+	//Commit only after the replacement definition and all of its runtime state
+	//have initialized successfully. Ownership of next's allocations moves here;
+	//next is stack storage and must not be freed separately.
+	n25dInstancePhysicsFreeState(instance);
+	instance->physics_state = next.physics_state;
+	instance->physics_deadzone = next.physics_deadzone;
+	instance->physics_active = next.physics_active;
+	instance->physics_base_values = next.physics_base_values;
+	instance->physics_published_values = next.physics_published_values;
+	instance->physics_output_owned = next.physics_output_owned;
+	instance->physics_param_count = next.physics_param_count;
+	instance->physics_param_capacity = next.physics_param_capacity;
+	instance->physics_accumulator = next.physics_accumulator;
+	instance->physics_dirty = next.physics_dirty;
+	instance->physics_gravity = next.physics_gravity;
+	instance->physics_wind = next.physics_wind;
+	instance->physics_force_valid = next.physics_force_valid;
+	free(published);
+	return 0;
+}
+
+int32_t n25dInstanceUpdatePhysics(n25dInstance* instance, double dt)
+{
+	const n25dPhysics* definition;
+	n25dPhysicsParam* params = NULL;
+	n25dPhysicsState nextState;
+	n25dPhysicsSpring* nextSprings = NULL;
+	float* nextBase = NULL;
+	double accumulator;
+	int32_t count;
+	int32_t i;
+	int32_t steps;
+	int32_t dueSteps = 0;
+	int32_t rc = -1;
+	int32_t forceChanged;
+	const double step = N25D_INSTANCE_PHYSICS_STEP;
+	if (instance == NULL || instance->model == NULL || !instance->physics_active ||
+		!isfinite(dt) || dt < 0.0)
+		return -1;
+	definition = n25dModelGetPhysics(instance->model);
+	if (definition == NULL || !n25dInstancePhysicsSyncBase(instance))
+		return -1;
+	forceChanged = n25dInstancePhysicsForcesChanged(instance);
+	if (forceChanged)
+	{
+		//Force changes are live inputs, not a new serialized layout. The base-bus
+		//observation below wakes them even on the output-only path.
+		instance->physics_dirty = 1;
+	}
+	accumulator = instance->physics_accumulator + dt;
+	if (accumulator > N25D_INSTANCE_PHYSICS_MAX_ACCUMULATOR)
+		accumulator = N25D_INSTANCE_PHYSICS_MAX_ACCUMULATOR;
+	while (accumulator + 1e-9 >= step && dueSteps < N25D_INSTANCE_PHYSICS_MAX_STEPS)
+	{
+		accumulator -= step;
+		if (accumulator < 0.0 && accumulator > -1e-9)
+			accumulator = 0.0;
+		dueSteps++;
+	}
+	if (dueSteps == N25D_INSTANCE_PHYSICS_MAX_STEPS)
+		accumulator = 0.0;
+	//With every chain calm and no bus write pending, fixed steps only consume
+	//the accumulator. Avoid all temporary arrays and another transform pass.
+	if (!forceChanged && !instance->physics_dirty &&
+		n25dInstancePhysicsAllCalm(instance))
+	{
+		//Equal snapshots do not prove that raw ID or metadata writes are valid.
+		//Validate the saved base values with current metadata without allocating.
+		if (n25dPhysicsValidateState(definition, &instance->physics_state, NULL, 0) != 0 ||
+			n25dPhysicsValidateModelParams(definition, instance->model,
+				instance->physics_base_values, NULL, 0) != 0)
+			return -1;
+		instance->physics_accumulator = accumulator;
+		return 0;
+	}
+	count = instance->model->nParamC;
+	params = n25dInstancePhysicsParams(instance->model);
+	nextBase = (float*)malloc((size_t)(count > 0 ? count : 1) * sizeof(*nextBase));
+	if (params == NULL || nextBase == NULL)
+		goto done;
+	if (count > 0)
+		memcpy(nextBase, instance->physics_base_values, (size_t)count * sizeof(*nextBase));
+	nextState = instance->physics_state;
+	nextState.springs = instance->physics_state.springs;
+	for (i = 0; i < count; i++)
+		params[i].value = nextBase[i];
+	if (n25dPhysicsStateWakeForParams(definition, &nextState, params, count, NULL, 0) != 0)
+		goto done;
+	//No spring copy is needed for a render-only call or when observation leaves
+	//every chain calm. Otherwise copy once for transactional fixed-step updates.
+	if (dueSteps > 0)
+	{
+		//Multiple settings can share a parameter through an earlier output, so
+		//observation alone cannot prove that all springs will remain untouched.
+		int32_t needCopy = definition->settingCount > 1;
+		for (i = 0; i < definition->settingCount && !needCopy; i++)
+			if (!nextState.chains[i].calm)
+			{
+				needCopy = 1;
+				break;
+			}
+		if (needCopy && instance->physics_state.count > 0)
+		{
+			nextSprings = (n25dPhysicsSpring*)malloc((size_t)instance->physics_state.count *
+				sizeof(*nextSprings));
+			if (nextSprings == NULL)
+				goto done;
+			memcpy(nextSprings, instance->physics_state.springs,
+				(size_t)instance->physics_state.count * sizeof(*nextSprings));
+			nextState.springs = nextSprings;
+		}
+	}
+	for (steps = 0; steps < dueSteps; steps++)
+	{
+		//Each step starts from the saved base bus. Non-output values follow the
+		//published bus; output bases stay untouched so Weight<100 cannot feed
+		//back a previous physics result into the next step.
+		for (i = 0; i < count; i++)
+			params[i].value = nextBase[i];
+		rc = n25dPhysicsEvaluate(definition, &nextState, params, count, step, NULL, 0);
+		if (rc != 0)
+			goto done;
+		for (i = 0; i < count; i++)
+			if (!instance->physics_output_owned[i])
+				nextBase[i] = params[i].value;
+	}
+	//Publish once after all due steps. A render-only call takes this same path
+	//with zero steps, so position/rotation/alpha are recomputed only once.
+	for (i = 0; i < count; i++)
+		params[i].value = nextBase[i];
+	rc = n25dPhysicsEvaluateOutputs(definition, &nextState, params, count, NULL, 0);
+	if (rc != 0)
+		goto done;
+	n25dInstancePhysicsPublish(instance, params);
+	if (count > 0)
+		memcpy(instance->physics_base_values, nextBase, (size_t)count * sizeof(*nextBase));
+	if (nextSprings != NULL)
+		memcpy(instance->physics_state.springs, nextSprings,
+			(size_t)instance->physics_state.count * sizeof(*nextSprings));
+	memcpy(instance->physics_state.chains, nextState.chains,
+		sizeof(instance->physics_state.chains));
+	instance->physics_state.chainCount = nextState.chainCount;
+	instance->physics_state.layoutHash = nextState.layoutHash;
+	instance->physics_state.deadzone = nextState.deadzone;
+	instance->physics_accumulator = accumulator;
+	instance->physics_gravity = definition->gravity;
+	instance->physics_wind = definition->wind;
+	instance->physics_force_valid = 1;
+	rc = 0;
+
+ done:
+	free(nextSprings);
+	free(nextBase);
+	free(params);
+	return rc;
+}
+
+int32_t n25dInstancePhysicsSettingCount(const n25dInstance* instance)
+{
+	if (instance == NULL || !instance->physics_active || instance->model == NULL ||
+		!instance->model->nPhysicsPresent)
+		return 0;
+	return instance->model->nPhysics.settingCount;
+}
+
+int32_t n25dInstancePhysicsVertexCount(const n25dInstance* instance)
+{
+	if (instance == NULL || !instance->physics_active || instance->model == NULL ||
+		!instance->model->nPhysicsPresent)
+		return 0;
+	return instance->model->nPhysics.vertexCount;
+}
+
+int32_t n25dInstanceSetPhysicsDeadzone(n25dInstance* instance,
+	const n25dPhysicsDeadzoneConfig* config)
+{
+	if (instance == NULL || !instance->physics_active ||
+		n25dPhysicsStateSetDeadzone(&instance->physics_state, config) != 0)
+		return -1;
+	instance->physics_deadzone = instance->physics_state.deadzone;
+	instance->physics_dirty = 1;
+	return 0;
+}
+
+int32_t n25dInstancePhysicsChainCalm(const n25dInstance* instance, int32_t settingIndex)
+{
+	if (instance == NULL || !instance->physics_active || instance->model == NULL)
+		return -1;
+	return n25dPhysicsStateChainCalm(&instance->physics_state, settingIndex);
+}
+
+
 // Independent playback instance section. Each instance owns one model and all clocks.
 static int32_t n25dInstanceMotionValid(n25dInstance* instance, int32_t motionID)
 {
@@ -1402,7 +2055,11 @@ static int32_t n25dInstanceReserveBase(n25dInstance* instance)
 
 static int32_t n25dInstanceCaptureBase(n25dInstance* instance)
 {
+	//Reserve before restoring the published physics bus. If this realloc fails,
+	//the caller still sees the prior publication rather than a restored base.
 	if (!n25dInstanceReserveBase(instance))
+		return 0;
+	if (!n25dInstancePhysicsBeforeMotion(instance))
 		return 0;
 	for (int32_t i = 0; i < instance->model->nParamC; i++)
 		instance->base_values[i] = instance->model->nParam[i].param_cur;
@@ -1428,13 +2085,19 @@ static int32_t n25dInstanceExtendBase(n25dInstance* instance)
 
 // Blend from a snapshot for params missing from either side. Params owned by
 // neither side are not written. Curve order matches n25dModelSampleMotion.
-static void n25dInstanceWriteBlend(n25dInstance* instance, double weight)
+static int32_t n25dInstanceWriteBlend(n25dInstance* instance, double weight)
 {
 	if (instance == NULL || !instance->base_valid ||
 		!n25dInstanceMotionValid(instance, instance->active))
-		return;
+		return 0;
+	//Preflight the motion-base grow before restoring physics. ExtendBase then
+	//only fills the snapshot and cannot fail on a second realloc.
+	if (!n25dInstanceReserveBase(instance))
+		return 0;
+	if (!n25dInstancePhysicsBeforeMotion(instance))
+		return 0;
 	if (!n25dInstanceExtendBase(instance))
-		return;
+		return 0;
 	if (!(weight >= 0.0))
 		weight = 0.0;
 	if (weight > 1.0)
@@ -1498,12 +2161,16 @@ static void n25dInstanceWriteBlend(n25dInstance* instance, double weight)
 		n25dModelSetParam(instance->model, i, (float)value);
 	}
 	n25dModelApplyParams(instance->model);
+	return n25dInstancePhysicsAfterMotion(instance);
 }
 
-static void n25dInstanceSampleActive(n25dInstance* instance)
+static int32_t n25dInstanceSampleActive(n25dInstance* instance)
 {
-	if (n25dInstanceMotionValid(instance, instance->active))
-		n25dModelSampleMotion(instance->model, instance->active, instance->time);
+	if (!n25dInstanceMotionValid(instance, instance->active) ||
+		!n25dInstancePhysicsBeforeMotion(instance))
+		return 0;
+	n25dModelSampleMotion(instance->model, instance->active, instance->time);
+	return n25dInstancePhysicsAfterMotion(instance);
 }
 
 static void n25dInstanceStop(n25dInstance* instance)
@@ -1592,14 +2259,16 @@ static void n25dInstanceProcessActive(n25dInstance* instance, double dt)
 			return;
 		}
 		int32_t completed = 0;
+		float previous_time = instance->time;
 		double left = n25dInstanceAdvanceClock(instance, instance->active, &instance->time,
 			dt, &completed);
-		if (!completed)
+		if (!n25dInstanceSampleActive(instance))
 		{
-			n25dInstanceSampleActive(instance);
+			instance->time = previous_time;
 			return;
 		}
-		n25dInstanceSampleActive(instance);
+		if (!completed)
+			return;
 		dt = left;
 		if (!n25dInstanceStartNext(instance))
 			return;
@@ -1614,8 +2283,15 @@ n25dInstance* n25dInstanceNew(n25dModel* model)
 	if (instance == NULL)
 		return NULL;
 	instance->model = model;
+	n25dPhysicsDeadzoneDefault(&instance->physics_deadzone);
 	instance->active = -1;
 	instance->outgoing = -1;
+	if (!n25dInstancePhysicsInit(instance))
+	{
+		n25dInstancePhysicsFreeState(instance);
+		free(instance);
+		return NULL; //Ownership remains with the caller on construction failure.
+	}
 	return instance;
 }
 
@@ -1623,6 +2299,9 @@ void n25dInstanceFree(n25dInstance* instance)
 {
 	if (instance == NULL)
 		return;
+	//Springs and snapshots do not retain the definition; release them before
+	//the owned model (and therefore its native definition) is freed.
+	n25dInstancePhysicsFreeState(instance);
 	free(instance->base_values);
 	n25dModelFree(instance->model);
 	free(instance);
@@ -1641,8 +2320,7 @@ int32_t n25dInstancePlay(n25dInstance* instance, int32_t motionID)
 	instance->active = motionID;
 	instance->paused = 0;
 	instance->playing = 1;
-	n25dInstanceSampleActive(instance);
-	return 0;
+	return n25dInstanceSampleActive(instance) ? 0 : -1;
 }
 
 void n25dInstancePause(n25dInstance* instance)
@@ -1668,6 +2346,7 @@ int32_t n25dInstanceSeek(n25dInstance* instance, float time)
 	if (instance == NULL || !n25dInstanceMotionValid(instance, instance->active) ||
 		!isfinite((double)time))
 		return -1;
+	float previous_time = instance->time;
 	float duration = n25dInstanceDuration(instance, instance->active);
 	if (duration <= 0.0f || time <= 0.0f)
 		instance->time = 0.0f;
@@ -1681,10 +2360,17 @@ int32_t n25dInstanceSeek(n25dInstance* instance, float time)
 	{
 		double weight = instance->transition_duration > 0.0
 			? instance->transition_elapsed / instance->transition_duration : 1.0;
-		n25dInstanceWriteBlend(instance, weight);
+		if (!n25dInstanceWriteBlend(instance, weight))
+		{
+			instance->time = previous_time;
+			return -1;
+		}
 	}
-	else
-		n25dInstanceSampleActive(instance);
+	else if (!n25dInstanceSampleActive(instance))
+	{
+		instance->time = previous_time;
+		return -1;
+	}
 	return 0;
 }
 
@@ -1700,10 +2386,7 @@ int32_t n25dInstanceFade(n25dInstance* instance, float duration)
 		instance->transition != 0 || !isfinite((double)duration) || duration < 0.0f)
 		return -1;
 	if (duration == 0.0f)
-	{
-		n25dInstanceSampleActive(instance);
-		return 0;
-	}
+		return n25dInstanceSampleActive(instance) ? 0 : -1;
 	if (!n25dInstanceCaptureBase(instance))
 		return -1;
 	instance->outgoing = -1;
@@ -1711,8 +2394,7 @@ int32_t n25dInstanceFade(n25dInstance* instance, float duration)
 	instance->transition = 1;
 	instance->transition_elapsed = 0.0;
 	instance->transition_duration = (double)duration;
-	n25dInstanceWriteBlend(instance, 0.0);
-	return 0;
+	return n25dInstanceWriteBlend(instance, 0.0) ? 0 : -1;
 }
 
 int32_t n25dInstanceFadeOut(n25dInstance* instance, float duration)
@@ -1729,22 +2411,22 @@ int32_t n25dInstanceFadeOut(n25dInstance* instance, float duration)
 	instance->transition_duration = (double)duration;
 	if (duration == 0.0f)
 	{
-		n25dInstanceWriteBlend(instance, 1.0);
+		if (!n25dInstanceWriteBlend(instance, 1.0))
+			return -1;
 		instance->transition = 0;
 		instance->transition_elapsed = 0.0;
 		instance->transition_duration = 0.0;
 		instance->base_valid = 0;
 		if (instance->queue_count > 0)
 		{
-			if (n25dInstanceStartNext(instance))
-				n25dInstanceSampleActive(instance);
+			if (n25dInstanceStartNext(instance) && !n25dInstanceSampleActive(instance))
+				return -1;
 		}
 		else
 			n25dInstanceStop(instance);
+		return 0;
 	}
-	else
-		n25dInstanceWriteBlend(instance, 0.0);
-	return 0;
+	return n25dInstanceWriteBlend(instance, 0.0) ? 0 : -1;
 }
 
 int32_t n25dInstanceCrossfade(n25dInstance* instance, int32_t motionID, float duration)
@@ -1766,16 +2448,16 @@ int32_t n25dInstanceCrossfade(n25dInstance* instance, int32_t motionID, float du
 	instance->transition_duration = (double)duration;
 	if (duration == 0.0f)
 	{
-		n25dInstanceWriteBlend(instance, 1.0);
+		if (!n25dInstanceWriteBlend(instance, 1.0))
+			return -1;
 		instance->outgoing = -1;
 		instance->outgoing_time = 0.0f;
 		instance->transition = 0;
 		instance->transition_duration = 0.0;
 		instance->base_valid = 0;
+		return 0;
 	}
-	else
-		n25dInstanceWriteBlend(instance, 0.0);
-	return 0;
+	return n25dInstanceWriteBlend(instance, 0.0) ? 0 : -1;
 }
 
 int32_t n25dInstanceQueue(n25dInstance* instance, int32_t motionID)
@@ -1783,15 +2465,20 @@ int32_t n25dInstanceQueue(n25dInstance* instance, int32_t motionID)
 	if (!n25dInstanceMotionValid(instance, motionID) ||
 		instance->queue_count >= N25D_INSTANCE_MAX_QUEUE)
 		return -1;
+	//An idle start samples after consuming the queue entry. Reserve the physics
+	//snapshots first so an allocation failure leaves queue and transport intact.
+	if (instance->active < 0 && instance->physics_active &&
+		!n25dInstancePhysicsPrepare(instance))
+		return -1;
 	int32_t tail = (instance->queue_head + instance->queue_count) % N25D_INSTANCE_MAX_QUEUE;
 	instance->queue[tail] = motionID;
 	instance->queue_count++;
 	if (instance->active < 0 && n25dInstanceStartNext(instance))
-		n25dInstanceSampleActive(instance);
+		return n25dInstanceSampleActive(instance) ? 0 : -1;
 	return 0;
 }
 
-void n25dInstanceUpdate(n25dInstance* instance, float dt)
+void n25dInstanceUpdateMotion(n25dInstance* instance, float dt)
 {
 	if (instance == NULL || !n25dInstanceMotionValid(instance, instance->active) ||
 		!instance->playing || !isfinite((double)dt) || dt < 0.0f)
@@ -1799,6 +2486,9 @@ void n25dInstanceUpdate(n25dInstance* instance, float dt)
 	double remaining = (double)dt;
 	if (instance->transition != 0)
 	{
+		float previous_time = instance->time;
+		float previous_outgoing_time = instance->outgoing_time;
+		double previous_elapsed = instance->transition_elapsed;
 		int32_t fade_out = instance->transition == 3;
 		double duration = instance->transition_duration;
 		double left = duration > instance->transition_elapsed
@@ -1819,7 +2509,13 @@ void n25dInstanceUpdate(n25dInstance* instance, float dt)
 		{
 			if (ends)
 				instance->transition_elapsed = duration;
-			n25dInstanceWriteBlend(instance, 1.0);
+			if (!n25dInstanceWriteBlend(instance, 1.0))
+			{
+				instance->time = previous_time;
+				instance->outgoing_time = previous_outgoing_time;
+				instance->transition_elapsed = previous_elapsed;
+				return;
+			}
 			instance->outgoing = -1;
 			instance->outgoing_time = 0.0f;
 			instance->transition = 0;
@@ -1840,7 +2536,8 @@ void n25dInstanceUpdate(n25dInstance* instance, float dt)
 			else if (completed)
 			{
 				double carry = remaining + overflow;
-				n25dInstanceSampleActive(instance);
+				if (!n25dInstanceSampleActive(instance))
+					return;
 				if (instance->queue_count > 0)
 				{
 					if (n25dInstanceStartNext(instance))
@@ -1855,12 +2552,26 @@ void n25dInstanceUpdate(n25dInstance* instance, float dt)
 		else
 		{
 			instance->transition_elapsed += step;
-			n25dInstanceWriteBlend(instance,
-				instance->transition_elapsed / instance->transition_duration);
+			if (!n25dInstanceWriteBlend(instance,
+				instance->transition_elapsed / instance->transition_duration))
+			{
+				instance->time = previous_time;
+				instance->outgoing_time = previous_outgoing_time;
+				instance->transition_elapsed = previous_elapsed;
+				return;
+			}
 		}
 		return;
 	}
 	n25dInstanceProcessActive(instance, remaining);
+}
+
+void n25dInstanceUpdate(n25dInstance* instance, float dt)
+{
+	if (instance == NULL || !isfinite((double)dt) || dt < 0.0f)
+		return;
+	n25dInstanceUpdateMotion(instance, dt);
+	(void)n25dInstanceUpdatePhysics(instance, (double)dt);
 }
 
 int32_t n25dPartParamNew(n25dPart* pPart)

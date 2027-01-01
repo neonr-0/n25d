@@ -46,7 +46,7 @@ test:
 	@fails=0; \
 	for t in $(filter-out test/odr_%,$(wildcard test/*.c)); do \
 		bin=$$(basename $$t .c); \
-		wrap=; case $$t in test/test_save_oom.c|test/test_evaluator.c) wrap='-Wl,--wrap=malloc -Wl,--wrap=realloc';; esac; \
+		wrap=; case $$t in test/test_save_oom.c|test/test_evaluator.c) wrap='-Wl,--wrap=malloc -Wl,--wrap=realloc';; test/test_instance_physics.c) wrap='-Wl,--wrap=malloc -Wl,--wrap=realloc -Wl,--wrap=calloc';; esac; \
 		if $(CC) $(CFLAGS) $$wrap -o /tmp/$$bin $$t $(LIB_SOURCES) -lm 2> /tmp/$$bin.err; then \
 			if /tmp/$$bin > /tmp/$$bin.out 2> /tmp/$$bin.run.err; then \
 				echo "PASS $$bin"; \

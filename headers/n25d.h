@@ -47,6 +47,7 @@
 #define MAX_ALLOC_N25D_POSE_ENTRIES 8
 #define MAX_MOTION_NAME 128 //max motion name length in bytes (enforced by n25dModelMotionNew + loader)
 #define N25D_MAX_PHYSICS_BYTES (16 * 1024 * 1024) //bounded native definition payload
+#define N25D_PHYSICS_MAX_DT 1.0 //maximum host dt accepted by one evaluation
 //Native physics payload envelope. The body is a deterministic scalar encoding,
 //not a raw C struct dump. All integer and IEEE-754 fields are little-endian.
 #define N25D_PHYSICS_MAGIC "N25DPHY1"
@@ -58,6 +59,9 @@
 #define MAX_ALLOC_N25D_MOTION_KEYS 16
 #define N25D_MAX_MORPH_KEYS 65536
 #define N25D_INSTANCE_MAX_QUEUE 64 // waiting motion IDs per instance
+#define N25D_INSTANCE_PHYSICS_STEP (1.0 / 30.0)
+#define N25D_INSTANCE_PHYSICS_MAX_ACCUMULATOR 0.25
+#define N25D_INSTANCE_PHYSICS_MAX_STEPS 8
 
 typedef struct n25dInstance n25dInstance;
 
@@ -112,6 +116,58 @@ int32_t n25dModelSetPhysicsBinary(n25dModel* p_n25dModel, const void* data, int3
 //Borrowed native definition; NULL when absent or for a NULL model. The pointer
 //and its arrays are valid until the next physics setter or model free; do not free.
 const n25dPhysics* n25dModelGetPhysics(const n25dModel* p_n25dModel);
+
+//Native spring evaluation. The definition and parameter table are borrowed;
+//state owns its spring array and fixed per-chain runtime records. All functions
+//validate before mutation and commit parameter/spring updates atomically. dt is
+//in seconds and must be in [0, N25D_PHYSICS_MAX_DT]. A zero-dt Evaluate is a
+//validated no-op; use WakeForParams to observe a base bus and EvaluateOutputs to
+//publish current springs without advancing them. Deadzone is opt-in per state.
+//StateInit requires zero-initialized or already-freed state storage (never
+//uninitialized storage), and rejects an already-initialized state. A deadzone
+//config may be installed before or after StateInit and is preserved by Init.
+//StateFree is NULL-safe, accepts zero/partial state, and leaves it zeroed for reuse.
+int32_t n25dPhysicsValidateParams(const n25dPhysics* physics,
+	const n25dPhysicsParam* params, int32_t paramCount, char* msg, int32_t msgLen);
+//Validate a model's parameter bus against a definition without allocating a
+//temporary parameter table. IDs, ranges, and defaults always come from model.
+//If values is non-NULL, values[i] supplies the value checked for parameter i
+//(normally the saved base bus); otherwise param_cur is used. A non-NULL values
+//array must have model->nParamC entries. Unnamed and unreferenced entries retain
+//the same non-finite metadata exemption as ValidateParams.
+int32_t n25dPhysicsValidateModelParams(const n25dPhysics* physics,
+	const n25dModel* model, const float* values, char* msg, int32_t msgLen);
+//Validate a definition/state association without evaluating or allocating.
+int32_t n25dPhysicsValidateState(const n25dPhysics* physics,
+	const n25dPhysicsState* state, char* msg, int32_t msgLen);
+int32_t n25dPhysicsStateInit(n25dPhysicsState* state, const n25dPhysics* physics,
+	char* msg, int32_t msgLen);
+void n25dPhysicsStateFree(n25dPhysicsState* state);
+//Fill a config with the enabled defaults above. A zero-initialized state has
+//deadzone disabled, preserving explicit/reference evaluation. SetDeadzone may
+//be called before or after StateInit, accepts NULL to disable and wakes every
+//chain; invalid thresholds are rejected without changing the config. WakeChain
+//uses a zero-based setting index.
+int32_t n25dPhysicsStateSetDeadzone(n25dPhysicsState* state,
+	const n25dPhysicsDeadzoneConfig* config);
+void n25dPhysicsDeadzoneDefault(n25dPhysicsDeadzoneConfig* config);
+void n25dPhysicsStateWake(n25dPhysicsState* state);
+void n25dPhysicsStateWakeChain(n25dPhysicsState* state, int32_t settingIndex);
+//Return 1 for a calm chain, 0 for an active chain, or -1 for a bad index/state.
+int32_t n25dPhysicsStateChainCalm(const n25dPhysicsState* state, int32_t settingIndex);
+//Observe a base parameter bus without advancing springs. Calm chains wake when
+//input/force or spring activity exceeds the wake thresholds; smaller changes
+//retain hysteresis. Validation and errors are atomic.
+int32_t n25dPhysicsStateWakeForParams(const n25dPhysics* physics,
+	n25dPhysicsState* state, const n25dPhysicsParam* params, int32_t paramCount,
+	char* msg, int32_t msgLen);
+int32_t n25dPhysicsEvaluate(const n25dPhysics* physics, n25dPhysicsState* state,
+	n25dPhysicsParam* params, int32_t paramCount, double dt, char* msg, int32_t msgLen);
+//For a deadzone-enabled state, call WakeForParams first when base inputs may
+//have changed; output-only publication itself does not advance or wake springs.
+int32_t n25dPhysicsEvaluateOutputs(const n25dPhysics* physics,
+	const n25dPhysicsState* state, n25dPhysicsParam* params, int32_t paramCount,
+	char* msg, int32_t msgLen);
 #pragma region n25dParts
 //////////////////////////////////////////////////////////////////////////
 // Parts section
@@ -530,6 +586,9 @@ void n25dInstanceFree(n25dInstance* instance);
 // Borrowed model pointer; NULL on a NULL instance. Valid until instance free.
 n25dModel* n25dInstanceGetModel(n25dInstance* instance);
 
+// Motion operations with a status return report invalid input or snapshot
+// allocation failure with -1. A failed transition blend retains its state so a
+// later update can retry it.
 // Start/restart motion at time 0. Queue entries are preserved.
 int32_t n25dInstancePlay(n25dInstance* instance, int32_t motionID);
 // Pause freezes clocks and transition weights across queue advancement.
@@ -551,10 +610,48 @@ int32_t n25dInstanceFadeOut(n25dInstance* instance, float duration);
 int32_t n25dInstanceCrossfade(n25dInstance* instance, int32_t motionID, float duration);
 // Append a waiting motion; starts immediately when idle. Full/invalid -> -1.
 int32_t n25dInstanceQueue(n25dInstance* instance, int32_t motionID);
-// Advance by finite nonnegative dt. Completion carries leftover time into queue,
-// including when motion completion ends a fade or crossfade early.
-// Invalid dt is ignored. NULL-safe.
+// Advance motion and, when the model has a native definition, automatic
+// physics by the same host dt. Motion completion carries leftover time into
+// queue, including when motion completion ends a fade or crossfade early.
+// Physics uses an independent per-instance accumulator and fixed 1/30 steps;
+// output publication occurs on calls with pending writes or active chains. A
+// fully calm, unchanged update may skip allocation/recompute. Invalid dt is ignored.
+// NULL-safe. Motion rollback does not roll back an independently successful
+// physics update. This best-effort API discards physics status; use the separate
+// n25dInstanceUpdateMotion and n25dInstanceUpdatePhysics calls for independent
+// scheduling and physics error reporting.
 void n25dInstanceUpdate(n25dInstance* instance, float dt);
+// Advance only motion clocks. This is the composition counterpart to
+// n25dInstanceUpdatePhysics when motion and physics have independent hosts.
+// A failed transition blend restores the previous clocks and leaves the
+// transition active, so repeating the same dt retries the composition.
+void n25dInstanceUpdateMotion(n25dInstance* instance, float dt);
+// Advance automatic physics only. dt must be finite and nonnegative. Host time
+// is accumulated per instance (capped at N25D_INSTANCE_PHYSICS_MAX_ACCUMULATOR);
+// exactly 1/30-second steps advance active springs. Calm chains do not advance.
+// dt==0 adds no host time, but an already accumulated due step may still run;
+// output-only publication still occurs after RestoreBase or a bus write. Fully
+// calm unchanged calls may skip publication. Returns 0 on success/-1
+// on invalid dt, missing definition, unresolved IDs, or evaluation failure.
+int32_t n25dInstanceUpdatePhysics(n25dInstance* instance, double dt);
+// Capture the current non-physics bus after a raw writer. Restore it before a
+// writer when the writer may rewrite a physics-owned output with its old value.
+int32_t n25dInstanceCapturePhysicsBase(n25dInstance* instance);
+int32_t n25dInstanceRestorePhysicsBase(n25dInstance* instance);
+// Restore the saved non-physics bus, then re-read the model's current native
+// definition and reset springs/accumulator. The model retains definition
+// ownership; call after n25dModelSetPhysics* when an already-created instance
+// must follow a replacement or removal. A failed reset preserves the prior
+// published bus and retains any old state until re-init succeeds; retry is safe.
+int32_t n25dInstanceResetPhysics(n25dInstance* instance);
+int32_t n25dInstancePhysicsSettingCount(const n25dInstance* instance);
+int32_t n25dInstancePhysicsVertexCount(const n25dInstance* instance);
+//Automatic instances and viewer states opt into the per-chain deadzone with
+//these enabled defaults. NULL disables it. Configuration changes wake chains.
+int32_t n25dInstanceSetPhysicsDeadzone(n25dInstance* instance,
+	const n25dPhysicsDeadzoneConfig* config);
+//Return 1 for calm, 0 for active, or -1 for an invalid instance/setting index.
+int32_t n25dInstancePhysicsChainCalm(const n25dInstance* instance, int32_t settingIndex);
 
 //////////////////////////////////////////////////////////////////////////
 // n25dPartSetParamVertexPos(n25dModel* p_n25dModel, int32_t n25dPartID, int32_t ParamID, int32_t Key, int32_t v, float x, float y);

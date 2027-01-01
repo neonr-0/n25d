@@ -237,6 +237,18 @@ typedef struct n25dMotion n25dMotion;
 #define N25D_PHYSICS_SOURCE_VERSION 3
 #define N25D_PHYSICS_MAX_FPS 1000.0
 #define N25D_PHYSICS_REFERENCE_FPS 30.0
+//Optional per-chain runtime deadzone defaults. Input thresholds use normalized
+//input units; force thresholds use model units; displacement is model units
+//per fixed step; velocity is model units/second; dwell is seconds.
+#define N25D_PHYSICS_DEADZONE_SLEEP_VELOCITY 0.001
+#define N25D_PHYSICS_DEADZONE_WAKE_VELOCITY 0.01
+#define N25D_PHYSICS_DEADZONE_SLEEP_INPUT 0.001
+#define N25D_PHYSICS_DEADZONE_WAKE_INPUT 0.01
+#define N25D_PHYSICS_DEADZONE_SLEEP_FORCE 0.001
+#define N25D_PHYSICS_DEADZONE_WAKE_FORCE 0.01
+#define N25D_PHYSICS_DEADZONE_SLEEP_DISPLACEMENT 0.001
+#define N25D_PHYSICS_DEADZONE_WAKE_DISPLACEMENT 0.01
+#define N25D_PHYSICS_DEADZONE_DWELL 0.25
 //129/256 bytes including NUL: IDs are at most 128 bytes, names 255 bytes.
 #define N25D_PHYSICS_ID_LEN 129
 #define N25D_PHYSICS_NAME_LEN 256
@@ -324,6 +336,88 @@ typedef struct n25dPhysics
 	int32_t outputCount;
 	int32_t vertexCount;
 } n25dPhysics;
+
+//Runtime spring state is caller-owned and is never part of the saved model.
+//One record per native definition vertex, in setting/vertex order. Gravity and
+//wind are live inputs, so they are excluded from layoutHash and observed as
+//deadzone wake events rather than requiring a layout reset.
+typedef struct n25dPhysicsSpring
+{
+	double x;
+	double y;
+	double vx;
+	double vy;
+	double lastGravityX;
+	double lastGravityY;
+	//Previous integrated position, used only by the optional runtime deadzone.
+	//It is runtime state and is never serialized in a model definition.
+	double previousX;
+	double previousY;
+} n25dPhysicsSpring;
+
+//Per-state deadzone thresholds. Input deltas use rotated normalized input units;
+//force deltas use model units, displacement is model units per fixed step,
+//velocity is model units/second, and dwell is seconds. Sleep thresholds must
+//be smaller than their corresponding wake thresholds.
+typedef struct n25dPhysicsDeadzoneConfig
+{
+	int32_t enabled;
+	double sleepVelocity;
+	double wakeVelocity;
+	double sleepInput;
+	double wakeInput;
+	double sleepForce;
+	double wakeForce;
+	double sleepDisplacement;
+	double wakeDisplacement;
+	double dwell;
+} n25dPhysicsDeadzoneConfig;
+
+//One runtime record per native setting (chain). The fixed array keeps state
+//copies transactional without another allocation. Input/force/calm bookkeeping
+//is per chain; every spring stores previousX/Y for displacement activity.
+typedef struct n25dPhysicsChainState
+{
+	int32_t vertexBase;
+	int32_t calm;
+	int32_t haveInput;
+	double calmTime;
+	double inputX;
+	double inputY;
+	double inputAngle;
+	double gravityX;
+	double gravityY;
+	double windX;
+	double windY;
+} n25dPhysicsChainState;
+
+//Zero-initialize before n25dPhysicsStateInit, or pass a state already cleared
+//by n25dPhysicsStateFree. Do not pass uninitialized storage. Init rejects a
+//live/already-initialized state; StateFree accepts zero or partial state and
+//leaves every field zero so the state can be reused safely. Deadzone is
+//disabled in a zero-initialized state; runtime instances opt in explicitly.
+//Spring/state layouts are public by-value ABI; recompile all consumers together.
+typedef struct n25dPhysicsState
+{
+	n25dPhysicsSpring* springs;
+	int32_t count;
+	uint64_t layoutHash;
+	int32_t chainCount;
+	n25dPhysicsChainState chains[N25D_PHYSICS_MAX_SETTINGS];
+	n25dPhysicsDeadzoneConfig deadzone;
+} n25dPhysicsState;
+
+//Borrowed, length-checked view of the mutable parameter bus. Evaluation writes
+//only value; ids and ranges remain caller-owned for the duration of the call.
+typedef struct n25dPhysicsParam
+{
+	const char* id;
+	int32_t idLen;
+	float value;
+	float minimum;
+	float maximum;
+	float defaultValue;
+} n25dPhysicsParam;
 //////////////////////////////////////////////////////////////////////////
 // n25dModel 
 //////////////////////////////////////////////////////////////////////////
